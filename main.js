@@ -28,7 +28,7 @@ __export(main_exports, {
   default: () => CommonsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian36 = require("obsidian");
+var import_obsidian38 = require("obsidian");
 
 // ../../packages/ui/dist/constants.js
 var CLS = "mrd";
@@ -417,7 +417,8 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
     terms: { ...DEFAULT_TERMS },
     statuses: new Map(BUILT_IN_STATUSES.map((x) => [x.id, { ...x }])),
     statusSince: /* @__PURE__ */ new Map(),
-    lastAt: ""
+    lastAt: "",
+    pkLinks: /* @__PURE__ */ new Map()
   };
   const fronts = /* @__PURE__ */ new Map();
   const sorted = [...events].sort((a, b) => a.at === b.at ? a.id.localeCompare(b.id) : a.at.localeCompare(b.at));
@@ -430,7 +431,7 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
     if (g) g.deleted = v;
   };
   for (const e of sorted) {
-    if (e.at > s.lastAt) s.lastAt = e.at;
+    if (e.at > s.lastAt && !e.t.startsWith("pk")) s.lastAt = e.at;
     switch (e.t) {
       case "member": {
         const m = e.member;
@@ -526,6 +527,15 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
           builtIn: (_d = cur == null ? void 0 : cur.builtIn) != null ? _d : false,
           deleted: !((_e = cur == null ? void 0 : cur.builtIn) != null ? _e : false) && e.deleted === true
         });
+        break;
+      }
+      case "pklink": {
+        const member = str(e.member);
+        const pk = str(e.pk).trim().toLowerCase();
+        if (!member) break;
+        for (const [m, u] of s.pkLinks) if (u === pk && m !== member) s.pkLinks.delete(m);
+        if (pk) s.pkLinks.set(member, pk);
+        else s.pkLinks.delete(member);
         break;
       }
       case "terms": {
@@ -3830,8 +3840,357 @@ var CommonsView = class extends import_obsidian34.ItemView {
 };
 
 // src/settings.ts
+var import_obsidian36 = require("obsidian");
+
+// src/pk/ui.ts
 var import_obsidian35 = require("obsidian");
-var CommonsSettingTab = class extends import_obsidian35.PluginSettingTab {
+
+// src/pk/client.ts
+var PK_BASE = "https://api.pluralkit.me/v2";
+var PkError = class extends Error {
+  constructor(kind, message, status = 0, code = 0) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+    this.code = code;
+    this.name = "PkError";
+  }
+};
+function scrub(text, token) {
+  let out = String(text != null ? text : "");
+  const t = token.trim();
+  if (t.length >= 4) out = out.split(t).join("[token]");
+  return out.replace(/(authorization["']?\s*[:=]\s*["']?)[^"',\s}]+/gi, "$1[token]");
+}
+var READ_GAP_MS = 110;
+var WRITE_GAP_MS = 350;
+var MAX_TRIES = 3;
+var MAX_WAIT_MS = 15e3;
+var PkClient = class {
+  constructor(o) {
+    this.o = o;
+    this.nextRead = 0;
+    this.nextWrite = 0;
+    var _a, _b;
+    this.sleep = (_a = o.sleep) != null ? _a : ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.now = (_b = o.now) != null ? _b : (() => Date.now());
+  }
+  getSystem() {
+    return this.request("GET", "/systems/@me");
+  }
+  getSettings() {
+    return this.request("GET", "/systems/@me/settings");
+  }
+  async getMembers() {
+    const list = await this.request("GET", "/systems/@me/members");
+    if (!Array.isArray(list)) throw new PkError("bad-response", "PluralKit sent an unexpected member list.");
+    return list.filter((m) => !!m && typeof m === "object" && typeof m.uuid === "string" && typeof m.id === "string");
+  }
+  /** Paced, retried request. Throws PkError with a scrubbed message. */
+  async request(method, path, body) {
+    var _a;
+    const token = this.o.token().trim();
+    if (!token) throw new PkError("auth", "No PluralKit token on this device.");
+    const req = {
+      url: PK_BASE + path,
+      method,
+      headers: { Authorization: token, "User-Agent": this.o.userAgent, ...body !== void 0 ? { "Content-Type": "application/json" } : {} },
+      ...body !== void 0 ? { body: JSON.stringify(body) } : {}
+    };
+    for (let attempt = 1; ; attempt++) {
+      await this.pace(method === "GET");
+      let res;
+      try {
+        res = await this.o.transport(req);
+      } catch (e) {
+        throw new PkError("offline", scrub(`Couldn't reach PluralKit (${(_a = e == null ? void 0 : e.message) != null ? _a : "no connection"}).`, token));
+      }
+      if (res.status >= 200 && res.status < 300) {
+        if (!res.text) return void 0;
+        try {
+          return JSON.parse(res.text);
+        } catch (e) {
+          throw new PkError("bad-response", "PluralKit sent a response Commons couldn't read.", res.status);
+        }
+      }
+      const err = parseError(res.text);
+      if (res.status === 429 && attempt < MAX_TRIES) {
+        await this.sleep(Math.min(MAX_WAIT_MS, Math.max(250, err.retryAfter || 1e3)));
+        continue;
+      }
+      throw mapError(res.status, err, token);
+    }
+  }
+  async pace(read) {
+    const t = this.now();
+    const at = Math.max(t, read ? this.nextRead : this.nextWrite);
+    if (read) this.nextRead = at + READ_GAP_MS;
+    else this.nextWrite = at + WRITE_GAP_MS;
+    if (at > t) await this.sleep(at - t);
+  }
+};
+function parseError(text) {
+  try {
+    const v = JSON.parse(text);
+    return {
+      code: typeof v.code === "number" ? v.code : 0,
+      message: typeof v.message === "string" ? v.message : "",
+      retryAfter: typeof v.retry_after === "number" ? v.retry_after : 0
+    };
+  } catch (e) {
+    return { code: 0, message: "", retryAfter: 0 };
+  }
+}
+function mapError(status, err, token) {
+  const detail = err.message ? ` PluralKit said: ${scrub(err.message, token)}` : "";
+  if (status === 401 || status === 403) return new PkError("auth", `PluralKit didn't accept the token. Get a new one with pk;token and connect again.${detail}`, status, err.code);
+  if (status === 404) return new PkError("notfound", `Not found in PluralKit.${detail}`, status, err.code);
+  if (status === 429) return new PkError("rate", "PluralKit asked Commons to slow down. It will try again later.", status, err.code);
+  if (status >= 500) return new PkError("server", `PluralKit is having trouble right now (${status}). Try again later.`, status, err.code);
+  return new PkError("api", `PluralKit refused the request (${status}${err.code ? `, code ${err.code}` : ""}).${detail}`, status, err.code);
+}
+
+// src/pk/sync.ts
+var pkName = (p) => (p.display_name || p.name || "").trim();
+function pkColour(c) {
+  const v = (c != null ? c : "").trim().replace(/^#/, "");
+  return /^[0-9a-f]{6}$/i.test(v) ? `#${v.toLowerCase()}` : "";
+}
+function linkRows(s, pkMembers) {
+  const byPk = /* @__PURE__ */ new Map();
+  for (const [m, u] of s.pkLinks) byPk.set(u, m);
+  const linkedIds = new Set(s.pkLinks.keys());
+  const unlinked = [...s.members.values()].filter((m) => m.status !== "archived" && !linkedIds.has(m.id));
+  return pkMembers.map((pk) => {
+    var _a, _b;
+    const mid = byPk.get(pk.uuid.toLowerCase());
+    const linked = mid ? (_a = s.members.get(mid)) != null ? _a : null : null;
+    let suggest = null;
+    if (!linked) {
+      const names = [pk.name, (_b = pk.display_name) != null ? _b : ""].map((n) => n.trim().toLowerCase()).filter(Boolean);
+      const hits = unlinked.filter((m) => names.includes(m.name.trim().toLowerCase()));
+      if (hits.length === 1) suggest = hits[0];
+    }
+    return { pk, linked, suggest };
+  });
+}
+function missingInPk(s, pkMembers) {
+  const have = new Set(pkMembers.map((p) => p.uuid.toLowerCase()));
+  return [...s.pkLinks].filter(([, u]) => !have.has(u)).map(([m]) => s.members.get(m)).filter((m) => !!m);
+}
+function linkCandidates(s) {
+  return [...s.members.values()].filter((m) => m.status !== "archived" && !s.pkLinks.has(m.id)).sort((a, b) => a.name.localeCompare(b.name));
+}
+function copyPlan(m, pk) {
+  var _a, _b, _c;
+  const rows = [];
+  const add = (field, label, current, incoming) => {
+    if (!incoming || incoming === current) return;
+    rows.push({ field, label, current, incoming, tick: !current.trim() });
+  };
+  add("name", "Name", m.name, pkName(pk));
+  add("pronouns", "Pronouns", m.pronouns, ((_a = pk.pronouns) != null ? _a : "").trim());
+  add("color", "Colour", m.color, pkColour(pk.color));
+  add("avatar", "Picture", (_b = m.avatar) != null ? _b : "", ((_c = pk.avatar_url) != null ? _c : "").trim());
+  return rows;
+}
+function memberFromPk(id, pk) {
+  var _a;
+  return { id, name: pkName(pk), pronouns: ((_a = pk.pronouns) != null ? _a : "").trim(), color: pkColour(pk.color), helps: "", status: "new" };
+}
+function pkNotes(sys, settings) {
+  var _a, _b, _c, _d, _e;
+  const lines = [];
+  const fp = (_b = (_a = sys.privacy) == null ? void 0 : _a.front_privacy) != null ? _b : "public";
+  const fh = (_d = (_c = sys.privacy) == null ? void 0 : _c.front_history_privacy) != null ? _d : "public";
+  const frontPublic = fp === "public" || fh === "public";
+  if (frontPublic) {
+    const what = fp === "public" && fh === "public" ? "who's fronting and your switch history are" : fp === "public" ? "who's fronting is" : "your switch history is";
+    lines.push(`In PluralKit, ${what} public: anyone can look it up with your system ID. Sending switches from Commons would make them visible there too.`);
+  }
+  const proxySwitch = ((_e = settings.proxy_switch) != null ? _e : "off") || "off";
+  if (proxySwitch === "off")
+    lines.push("PluralKit doesn't log a switch when you proxy, so proxying in Discord won't show up in Commons. To turn it on, send this in Discord: pk;config proxy switch new");
+  return { frontPublic, lines, proxySwitch };
+}
+
+// src/pk/ui.ts
+function pkSettings(containerEl, plugin, redraw) {
+  const pk = plugin.pk;
+  containerEl.createEl("h3", { text: "PluralKit" });
+  containerEl.createEl("p", {
+    cls: "setting-item-description",
+    text: "Connect to PluralKit to link its members to yours. For now Commons only reads from PluralKit: nothing is sent to it. Syncing switches comes in a later update, and will be off until you turn it on."
+  });
+  if (!pk.connected()) {
+    let token = "";
+    new import_obsidian35.Setting(containerEl).setName("Token").setDesc("Send pk;token to PluralKit in Discord and paste what it gives you. It's kept on this device only and never written into the vault, so connect each device once.").addText((t) => {
+      t.inputEl.type = "password";
+      t.inputEl.autocomplete = "off";
+      t.setPlaceholder("PluralKit token").onChange((v) => token = v);
+    }).addButton(
+      (b) => b.setButtonText("Connect").setCta().onClick(async () => {
+        b.setDisabled(true).setButtonText("Checking\u2026");
+        try {
+          const r = await pk.connect(token);
+          token = "";
+          new import_obsidian35.Notice(`Commons: connected to PluralKit${r.system.name ? ` (${r.system.name})` : ""}.`);
+        } catch (e) {
+          new import_obsidian35.Notice(`Commons: couldn't connect. ${e instanceof PkError ? e.message : "Something went wrong."}`, 8e3);
+        }
+        redraw();
+      })
+    );
+    return;
+  }
+  const st = pk.status();
+  const box = containerEl.createDiv({ cls: "setting-item-description cmn-pk-status" });
+  if (st) {
+    box.createDiv({ text: `System: ${st.systemName || "(no name)"} \xB7 ${st.memberCount} member${st.memberCount === 1 ? "" : "s"} in PluralKit` });
+    box.createDiv({ text: `Last checked: ${st.checkedAt ? ago(st.checkedAt, /* @__PURE__ */ new Date()) : "never"}` });
+    box.createDiv({ text: `Waiting to send: nothing. Sending isn't part of this version.` });
+    if (st.error) box.createDiv({ cls: "cmn-pk-error", text: `Last problem: ${st.error}` });
+    const notes = pkNotes({ id: "", uuid: "", name: st.systemName, privacy: { front_privacy: st.frontPrivacy, front_history_privacy: st.frontHistoryPrivacy } }, { proxy_switch: st.proxySwitch });
+    box.createDiv({ text: `Log a switch when proxying (PluralKit setting): ${notes.proxySwitch}` });
+    for (const l of notes.lines) box.createDiv({ cls: "cmn-pk-note", text: l });
+  }
+  new import_obsidian35.Setting(containerEl).addButton(
+    (b) => b.setButtonText("Check now").onClick(async () => {
+      b.setDisabled(true).setButtonText("Checking\u2026");
+      try {
+        await pk.check();
+      } catch (e) {
+        new import_obsidian35.Notice(`Commons: ${e instanceof PkError ? e.message : "couldn't check PluralKit."}`, 8e3);
+      }
+      redraw();
+    })
+  ).addButton((b) => b.setButtonText("Link members\u2026").setCta().onClick(() => new PkLinkModal(plugin, redraw).open())).addButton(
+    (b) => b.setButtonText("Disconnect").setWarning().onClick(() => {
+      pk.disconnect();
+      new import_obsidian35.Notice("Commons: disconnected from PluralKit on this device. Links and history are kept.");
+      redraw();
+    })
+  );
+}
+var PkLinkModal = class extends import_obsidian35.Modal {
+  constructor(plugin, after) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.after = after;
+    this.members = null;
+    this.error = "";
+  }
+  async onOpen() {
+    scopeEl(this.contentEl);
+    this.titleEl.setText("Link PluralKit members");
+    this.contentEl.createEl("p", { cls: "cmn-muted", text: "Loading members from PluralKit\u2026" });
+    try {
+      this.members = (await this.plugin.pk.check()).members;
+    } catch (e) {
+      this.error = e instanceof PkError ? e.message : "Couldn't load members from PluralKit.";
+    }
+    this.render();
+  }
+  render() {
+    const c = this.contentEl;
+    c.empty();
+    if (!this.members) {
+      c.createEl("p", { text: this.error });
+      new import_obsidian35.Setting(c).addButton((b) => b.setButtonText("Try again").onClick(() => void this.onOpen()));
+      return;
+    }
+    const s = this.plugin.state;
+    c.createEl("p", {
+      cls: "cmn-muted",
+      text: "Linking tells Commons which of your members is which PluralKit member. Nothing is linked until you choose, and nothing is sent to PluralKit."
+    });
+    const rows = linkRows(s, this.members);
+    if (!rows.length) c.createEl("p", { text: "PluralKit has no members in this system yet." });
+    const candidates = linkCandidates(s);
+    for (const r of rows) {
+      const set = new import_obsidian35.Setting(c).setName(pkName(r.pk) || "(no name)");
+      const col = pkColour(r.pk.color);
+      if (col) set.nameEl.prepend(createSpan({ cls: "cmn-dot", attr: { style: `--cmn-member:${col}` } }));
+      if (r.linked) {
+        set.setDesc(`Linked to ${r.linked.name || "Unnamed"}`);
+        const linked = r.linked;
+        set.addButton((b) => b.setButtonText("Copy details\u2026").onClick(() => new PkCopyModal(this.plugin, linked, r.pk, () => this.render()).open()));
+        set.addButton((b) => b.setButtonText("Unlink").onClick(async () => this.link(linked.id, "")));
+        continue;
+      }
+      set.setDesc(r.pk.pronouns ? `${r.pk.pronouns} \xB7 not linked` : "Not linked");
+      if (r.suggest) {
+        const m = r.suggest;
+        set.addButton((b) => b.setButtonText(`Link to ${m.name}`).setCta().onClick(async () => this.link(m.id, r.pk.uuid)));
+      }
+      if (candidates.length)
+        set.addDropdown((d) => {
+          d.addOption("", "Link to\u2026");
+          for (const m of candidates) d.addOption(m.id, m.name || "Unnamed");
+          d.onChange(async (v) => v && await this.link(v, r.pk.uuid));
+        });
+      set.addButton((b) => b.setButtonText("Add to Commons").onClick(async () => {
+        b.setDisabled(true).setButtonText("Adding\u2026");
+        await this.plugin.addMemberFromPk(r.pk);
+        this.render();
+      }));
+    }
+    const gone = missingInPk(s, this.members);
+    if (gone.length) {
+      c.createEl("h4", { text: "Not found in PluralKit" });
+      c.createEl("p", { cls: "cmn-muted", text: "These are linked to a PluralKit member that isn't in your system now. They're kept as they are; unlink them if that's right." });
+      for (const m of gone) new import_obsidian35.Setting(c).setName(m.name || "Unnamed").setDesc("Not found in PluralKit").addButton((b) => b.setButtonText("Unlink").onClick(async () => this.link(m.id, "")));
+    }
+    c.createEl("p", { cls: "cmn-muted", text: "Anyone you don't link is left for now. You can come back any time." });
+  }
+  async link(memberId, uuid) {
+    await this.plugin.linkPk(memberId, uuid);
+    this.render();
+  }
+  onClose() {
+    this.contentEl.empty();
+    this.after();
+  }
+};
+var PkCopyModal = class extends import_obsidian35.Modal {
+  constructor(plugin, member, pk, after) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.member = member;
+    this.pk = pk;
+    this.after = after;
+    this.rows = copyPlan(member, pk);
+  }
+  onOpen() {
+    scopeEl(this.contentEl);
+    this.titleEl.setText(`Copy from PluralKit: ${this.member.name || "Unnamed"}`);
+    const c = this.contentEl;
+    if (!this.rows.length) {
+      c.createEl("p", { text: "Nothing to copy: these already match, or PluralKit has nothing for them." });
+      return;
+    }
+    c.createEl("p", { cls: "cmn-muted", text: "Tick what to copy. Anything you've already filled in is left alone unless you tick it." });
+    for (const r of this.rows) {
+      const now = r.field === "avatar" ? r.current ? "a picture" : "none" : r.current || "(blank)";
+      const next = r.field === "avatar" ? "PluralKit's picture" : r.incoming;
+      new import_obsidian35.Setting(c).setName(r.label).setDesc(`Now: ${now}  \u2192  PluralKit: ${next}`).addToggle((t) => t.setValue(r.tick).onChange((v) => r.tick = v));
+    }
+    new import_obsidian35.Setting(c).addButton(
+      (b) => b.setButtonText("Copy ticked").setCta().onClick(async () => {
+        b.setDisabled(true).setButtonText("Copying\u2026");
+        await this.plugin.copyFromPk(this.member, this.pk, this.rows.filter((r) => r.tick).map((r) => r.field));
+        this.close();
+      })
+    );
+  }
+  onClose() {
+    this.contentEl.empty();
+    this.after();
+  }
+};
+
+// src/settings.ts
+var CommonsSettingTab = class extends import_obsidian36.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -3851,23 +4210,24 @@ var CommonsSettingTab = class extends import_obsidian35.PluginSettingTab {
       cofronting: "More than one here"
     };
     for (const k of Object.keys(DEFAULT_TERMS)) {
-      new import_obsidian35.Setting(containerEl).setName(labels[k]).setDesc(`Default: ${DEFAULT_TERMS[k]}`).addText((t) => t.setValue(this.plugin.state.terms[k]).onChange((v) => terms[k] = v));
+      new import_obsidian36.Setting(containerEl).setName(labels[k]).setDesc(`Default: ${DEFAULT_TERMS[k]}`).addText((t) => t.setValue(this.plugin.state.terms[k]).onChange((v) => terms[k] = v));
     }
-    new import_obsidian35.Setting(containerEl).addButton(
+    new import_obsidian36.Setting(containerEl).addButton(
       (b) => b.setButtonText("Save words").setCta().onClick(async () => {
         if (Object.keys(terms).length) await this.plugin.setTerms(terms);
         this.display();
       })
     );
     containerEl.createEl("h3", { text: "Behaviour" });
-    new import_obsidian35.Setting(containerEl).setName("Offer a handoff after a switch").setDesc("A small, skippable prompt. Never nags.").addToggle(
+    new import_obsidian36.Setting(containerEl).setName("Offer a handoff after a switch").setDesc("A small, skippable prompt. Never nags.").addToggle(
       (t) => t.setValue(this.plugin.settings.offerHandoffOnSwitch).onChange(async (v) => {
         this.plugin.settings.offerHandoffOnSwitch = v;
         await this.plugin.saveSettings();
       })
     );
+    pkSettings(containerEl, this.plugin, () => this.display());
     containerEl.createEl("h3", { text: "Storage" });
-    new import_obsidian35.Setting(containerEl).setName("Folder").setDesc("Where the Commons log lives in the vault. Changing it does not move anything: entries already written stay where they are.").addText(
+    new import_obsidian36.Setting(containerEl).setName("Folder").setDesc("Where the Commons log lives in the vault. Changing it does not move anything: entries already written stay where they are.").addText(
       (t) => t.setValue(this.plugin.settings.folder).onChange(async (v) => {
         this.plugin.settings.folder = v.trim() || "Commons";
         await this.plugin.saveSettings();
@@ -3885,9 +4245,132 @@ var CommonsSettingTab = class extends import_obsidian35.PluginSettingTab {
   }
 };
 
+// src/pk/connection.ts
+var TOKEN_KEY = "commons:pk:token";
+var STATUS_KEY = "commons:pk:status";
+var PkConnection = class {
+  constructor(local, transport, userAgent, sleep) {
+    this.local = local;
+    this.transport = transport;
+    this.userAgent = userAgent;
+    this.sleep = sleep;
+  }
+  token() {
+    try {
+      const v = this.local.loadLocalStorage(TOKEN_KEY);
+      return typeof v === "string" ? v : "";
+    } catch (e) {
+      return "";
+    }
+  }
+  connected() {
+    return !!this.token();
+  }
+  status() {
+    try {
+      const v = this.local.loadLocalStorage(STATUS_KEY);
+      return v && typeof v === "object" && typeof v.checkedAt === "string" ? v : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  client(token = this.token()) {
+    return new PkClient({ transport: this.transport, token: () => token, userAgent: this.userAgent, sleep: this.sleep });
+  }
+  /** Check a token and keep it only if PluralKit accepts it. On failure nothing
+   * is stored, and the message is scrubbed. */
+  async connect(raw) {
+    const token = raw.trim();
+    if (!token) throw new PkError("auth", "Paste the token PluralKit gave you (send pk;token in Discord).");
+    const r = await this.runCheck(token, false);
+    this.local.saveLocalStorage(TOKEN_KEY, token);
+    this.saveStatus(r, "");
+    return r;
+  }
+  /** Re-check with the stored token. Records the result (scrubbed) either way. */
+  async check() {
+    return this.runCheck(this.token(), true);
+  }
+  disconnect() {
+    this.local.saveLocalStorage(TOKEN_KEY, null);
+    this.local.saveLocalStorage(STATUS_KEY, null);
+  }
+  async runCheck(token, record) {
+    const c = this.client(token);
+    try {
+      const system = await c.getSystem();
+      const settings = await c.getSettings();
+      const members = await c.getMembers();
+      const r = { system, settings, members };
+      if (record) this.saveStatus(r, "");
+      return r;
+    } catch (e) {
+      const msg = scrub(e instanceof Error ? e.message : String(e), token);
+      if (record) {
+        const prev = this.status();
+        this.saveRaw({ ...prev != null ? prev : blankStatus(), checkedAt: (/* @__PURE__ */ new Date()).toISOString(), error: msg });
+      }
+      throw e instanceof PkError ? new PkError(e.kind, msg, e.status, e.code) : new PkError("api", msg);
+    }
+  }
+  saveStatus(r, error) {
+    var _a, _b, _c, _d, _e, _f;
+    this.saveRaw({
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      systemName: ((_a = r.system.name) != null ? _a : "").trim(),
+      memberCount: r.members.length,
+      frontPrivacy: (_c = (_b = r.system.privacy) == null ? void 0 : _b.front_privacy) != null ? _c : "public",
+      frontHistoryPrivacy: (_e = (_d = r.system.privacy) == null ? void 0 : _d.front_history_privacy) != null ? _e : "public",
+      proxySwitch: (_f = r.settings.proxy_switch) != null ? _f : "off",
+      error
+    });
+  }
+  saveRaw(s) {
+    try {
+      this.local.saveLocalStorage(STATUS_KEY, s);
+    } catch (e) {
+    }
+  }
+};
+function blankStatus() {
+  return { checkedAt: "", systemName: "", memberCount: 0, frontPrivacy: "", frontHistoryPrivacy: "", proxySwitch: "", error: "" };
+}
+
+// src/pk/transport.ts
+var import_obsidian37 = require("obsidian");
+var obsidianTransport = async (req) => {
+  var _a;
+  const r = await (0, import_obsidian37.requestUrl)({ url: req.url, method: req.method, headers: req.headers, body: req.body, contentType: req.headers["Content-Type"], throw: false });
+  let text = "";
+  try {
+    text = (_a = r.text) != null ? _a : "";
+  } catch (e) {
+    text = "";
+  }
+  return { status: r.status, text };
+};
+var MAX_AVATAR_BYTES = 8 * 1024 * 1024;
+async function fetchAvatar(url, userAgent) {
+  var _a, _b, _c, _d, _e;
+  if (!/^https:\/\//i.test(url)) return null;
+  try {
+    const r = await (0, import_obsidian37.requestUrl)({ url, method: "GET", headers: { "User-Agent": userAgent }, throw: false });
+    if (r.status < 200 || r.status >= 300) return null;
+    const type = String((_d = (_c = (_a = r.headers) == null ? void 0 : _a["content-type"]) != null ? _c : (_b = r.headers) == null ? void 0 : _b["Content-Type"]) != null ? _d : "").split(";")[0].trim();
+    if (!type.startsWith("image/")) return null;
+    const buf = r.arrayBuffer;
+    if (!buf || buf.byteLength === 0 || buf.byteLength > MAX_AVATAR_BYTES) return null;
+    const ext = ((_e = type.split("/")[1]) == null ? void 0 : _e.replace(/[^a-z0-9]/g, "")) || "png";
+    const base = (url.split("?")[0].split("/").pop() || "avatar").replace(/\.[^.]*$/, "");
+    return new File([buf], `pk-${base}.${ext}`, { type });
+  } catch (e) {
+    return null;
+  }
+}
+
 // src/main.ts
 var DEFAULTS = { folder: "Commons", offerHandoffOnSwitch: true };
-var CommonsPlugin = class extends import_obsidian36.Plugin {
+var CommonsPlugin = class extends import_obsidian38.Plugin {
   constructor() {
     super(...arguments);
     this.settings = { ...DEFAULTS };
@@ -3936,6 +4419,7 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
     this.settings = { ...DEFAULTS, ...await this.loadData() };
     this.store = new CommonsStore(this.app, () => this.settings.folder);
     this.drafts = new Drafts(this.app);
+    this.pk = new PkConnection(this.app, obsidianTransport, this.userAgent());
     this.addRibbonIcon("users", "Open Commons", () => void this.openView());
     this.addCommand({ id: "open", name: "Open Commons", callback: () => void this.openView() });
     this.addCommand({ id: "set-here", name: "Set who's here", callback: () => this.openHere() });
@@ -3946,7 +4430,7 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
       name: "Write Commons lines into past daily notes (creates missing notes)",
       callback: async () => {
         const r = await mirrorToDailyNotes(this.app, this.state, this.store.device(), /* @__PURE__ */ new Date(), { allowCreatePast: true });
-        new import_obsidian36.Notice(`Commons: wrote ${r.written} line${r.written === 1 ? "" : "s"}.`);
+        new import_obsidian38.Notice(`Commons: wrote ${r.written} line${r.written === 1 ? "" : "s"}.`);
       }
     });
     this.registerObsidianProtocolHandler("commons", (p) => {
@@ -3958,7 +4442,7 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
       else void this.openView();
     });
     this.addSettingTab(new CommonsSettingTab(this.app, this));
-    const reload = (0, import_obsidian36.debounce)(() => void this.reload(), 400, true);
+    const reload = (0, import_obsidian38.debounce)(() => void this.reload(), 400, true);
     this.registerEvent(this.app.vault.on("modify", (f) => this.store.isLogPath(f.path) && reload()));
     this.registerEvent(this.app.vault.on("create", (f) => this.store.isLogPath(f.path) && reload()));
     this.app.workspace.onLayoutReady(() => void this.reload(true));
@@ -4002,7 +4486,7 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
     await this.store.record([e]);
     await this.reload();
     const waiting = this.store.outbox().length;
-    if (waiting) new import_obsidian36.Notice(`Commons: saved on this device; ${waiting} entr${waiting === 1 ? "y is" : "ies are"} waiting to reach the vault and will retry.`);
+    if (waiting) new import_obsidian38.Notice(`Commons: saved on this device; ${waiting} entr${waiting === 1 ? "y is" : "ies are"} waiting to reach the vault and will retry.`);
     return e.id;
   }
   // ── actions ──────────────────────────────────────────────────────────────
@@ -4017,13 +4501,13 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
       frag.createSpan({ text: "Want to leave a handoff for whoever's next? " });
       const b = frag.createEl("button", { text: "Write one" });
       b.onclick = () => this.openHandoff(prev);
-      new import_obsidian36.Notice(frag, 8e3);
+      new import_obsidian38.Notice(frag, 8e3);
     }
   }
   async logGap() {
     const w = gapWindow(this.state, /* @__PURE__ */ new Date());
     if (!w) {
-      new import_obsidian36.Notice("Commons: nothing recorded yet, so there's no gap to log.");
+      new import_obsidian38.Notice("Commons: nothing recorded yet, so there's no gap to log.");
       return;
     }
     const id = await this.record("gap", { from: w.from, to: w.to, clues: "" });
@@ -4042,6 +4526,53 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
   }
   async setTerms(terms) {
     await this.record("terms", { terms });
+  }
+  // ── PluralKit (phase 1: link only, nothing is sent) ─────────────────────
+  userAgent() {
+    var _a, _b;
+    return `Commons-Obsidian/${(_b = (_a = this.manifest) == null ? void 0 : _a.version) != null ? _b : "0"}`;
+  }
+  /** Link a member to a PluralKit member UUID ("" unlinks). */
+  async linkPk(memberId, uuid) {
+    await this.record("pklink", { member: memberId, pk: uuid.trim().toLowerCase() });
+  }
+  /** Add a PluralKit member to Commons and link them, in one batch. Only ever
+   * called from an explicit "Add to Commons". */
+  async addMemberFromPk(pk) {
+    const m = memberFromPk(newId(), pk);
+    const pic = pk.avatar_url ? await this.pkPicture(pk.avatar_url) : "";
+    if (pic) m.avatar = pic;
+    await this.store.record([this.store.event("member", { member: m }), this.store.event("pklink", { member: m.id, pk: pk.uuid.toLowerCase() })]);
+    await this.reload();
+    new import_obsidian38.Notice(`Commons: added ${m.name || "a member"} from PluralKit.${pk.avatar_url && !pic ? " Their picture couldn't be copied." : ""}`);
+  }
+  /** Copy the chosen fields from PluralKit onto a member (a normal profile save). */
+  async copyFromPk(m, pk, fields) {
+    var _a;
+    if (!fields.length) return;
+    const next = { ...m };
+    if (fields.includes("name")) next.name = pkName(pk);
+    if (fields.includes("pronouns")) next.pronouns = ((_a = pk.pronouns) != null ? _a : "").trim();
+    if (fields.includes("color")) next.color = pkColour(pk.color) || next.color;
+    let picFailed = false;
+    if (fields.includes("avatar") && pk.avatar_url) {
+      const pic = await this.pkPicture(pk.avatar_url);
+      if (pic) next.avatar = pic;
+      else picFailed = true;
+    }
+    await this.saveMember(next);
+    if (picFailed) new import_obsidian38.Notice("Commons: the picture couldn't be copied from PluralKit; everything else was.");
+  }
+  /** Save a PluralKit avatar into the vault through the normal image route. */
+  async pkPicture(url) {
+    const f = await fetchAvatar(url, this.userAgent());
+    if (!f) return "";
+    try {
+      return await this.saveImage(f);
+    } catch (e) {
+      console.warn("commons: couldn't save a PluralKit picture", e == null ? void 0 : e.message);
+      return "";
+    }
   }
   // ── speaker (C2) ─────────────────────────────────────────────────────────
   /** Who's writing, for chat/letters/votes. Sticky per device; defaults to
@@ -4106,7 +4637,7 @@ var CommonsPlugin = class extends import_obsidian36.Plugin {
     });
     await this.store.record([e]);
     await this.reload();
-    new import_obsidian36.Notice(ok ? "Added to today's journal." : "Saved in Commons; it will be added to today's note when the note can be written.");
+    new import_obsidian38.Notice(ok ? "Added to today's journal." : "Saved in Commons; it will be added to today's note when the note can be written.");
   }
   /** Write any of this device's entries that couldn't reach today's note yet. */
   async retryJournal() {

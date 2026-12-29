@@ -121,3 +121,8 @@ body:not(.is-mobile) .cmn-actions-list button { min-height: 32px; }
 body.is-mobile .cmn-zoom { display: none; }
 .cmn-notes { width: 100%; min-height: 6em; }
 .cmn-avatar-preview { width: 40px; height: 40px; } .cmn-avatar-preview.is-hidden { display: none; }
+
+/* PluralKit (settings) */
+.cmn-pk-status { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; }
+.cmn-pk-error { color: var(--text-error); }
+.cmn-pk-note { border-left: 3px solid var(--background-modifier-border); padding-left: 8px; }
