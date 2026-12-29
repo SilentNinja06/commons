@@ -1,7 +1,7 @@
 {
 	"id": "commons",
 	"name": "Commons",
-	"version": "0.9.0",
+	"version": "0.10.0",
 	"minAppVersion": "1.4.0",
 	"description": "A shared place for a collective: who's here, handoffs, gaps, members. Mobile-first. Optional PluralKit link (off until you connect it).",
 	"author": "SilentNinja06",

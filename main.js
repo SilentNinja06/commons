@@ -185,7 +185,11 @@ ${add.join("\n")}
 }
 function unionEvents(lists) {
   const byId = /* @__PURE__ */ new Map();
-  for (const l of lists) for (const e of l) if (!byId.has(e.id)) byId.set(e.id, e);
+  for (const l of lists)
+    for (const e of l) {
+      const had = byId.get(e.id);
+      if (!had || e.dev < had.dev) byId.set(e.id, e);
+    }
   return [...byId.values()].sort((a, b) => a.at === b.at ? a.id.localeCompare(b.id) : a.at.localeCompare(b.at));
 }
 function newId() {
@@ -371,6 +375,22 @@ var Drafts = class {
     el2.addEventListener("input", () => this.set(key2, el2.value));
   }
 };
+function draftAuthor(d, dkey, isMember, fallback) {
+  const raw = d.get(`${dkey}:by`);
+  if (raw !== void 0) {
+    try {
+      const v = JSON.parse(raw);
+      if (Array.isArray(v) && v.every((x) => typeof x === "string" && isMember(x))) return v;
+    } catch (e) {
+    }
+  }
+  return fallback;
+}
+function pinDraftAuthor(d, dkey, text, speaker) {
+  const k = `${dkey}:by`;
+  if (!text.trim()) d.clear(k);
+  else if (d.get(k) === void 0) d.set(k, JSON.stringify(speaker()));
+}
 
 // src/model.ts
 var DEFAULT_TERMS = {
@@ -401,12 +421,43 @@ var SPECIAL_LABEL = {
 function blankMember(id, p = {}) {
   return { id, name: "", pronouns: "", color: "", helps: "", status: "new", ...p };
 }
+function pkId(uuid) {
+  return String(uuid != null ? uuid : "").toLowerCase().replace(/-/g, "");
+}
+function whoFromPk(pkWho, links) {
+  if (pkWho.length === 0) return [SPECIAL.nobody];
+  const byPk = /* @__PURE__ */ new Map();
+  for (const [m, u] of links) byPk.set(u, m);
+  const out = [];
+  let unknown = false;
+  for (const u of pkWho) {
+    const m = byPk.get(u.toLowerCase());
+    if (m) {
+      if (!out.includes(m)) out.push(m);
+    } else unknown = true;
+  }
+  if (unknown) out.push(SPECIAL.unknown);
+  return out;
+}
+function pkMembersOf(who, links) {
+  if (who.includes(SPECIAL.nobody) && who.every((w) => w.startsWith("?"))) return [];
+  const out = [];
+  for (const w of who) {
+    if (w.startsWith("?")) continue;
+    const u = links.get(w);
+    if (!u) return null;
+    if (!out.includes(u)) out.push(u);
+  }
+  return out;
+}
+var sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+var ECHO_MS = 1e3;
 var str = (v) => typeof v === "string" ? v : "";
 var strs = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
 var HANDOFF_FIELDS = ["did", "unfinished", "body", "headsUp", "held", "to", "by"];
 var GAP_FIELDS = ["clues", "from", "to"];
 function fold(events, now = /* @__PURE__ */ new Date()) {
-  var _a, _b, _c, _d, _e, _f;
+  var _a, _b, _c, _d, _e, _f, _g;
   const s = {
     members: /* @__PURE__ */ new Map(),
     memberHistory: /* @__PURE__ */ new Map(),
@@ -418,8 +469,11 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
     statuses: new Map(BUILT_IN_STATUSES.map((x) => [x.id, { ...x }])),
     statusSince: /* @__PURE__ */ new Map(),
     lastAt: "",
-    pkLinks: /* @__PURE__ */ new Map()
+    pkLinks: /* @__PURE__ */ new Map(),
+    pkConfig: { receive: false, send: false, receiveFrom: "", sendOn: [] },
+    pkKnown: /* @__PURE__ */ new Set()
   };
+  const pkSent = /* @__PURE__ */ new Map();
   const fronts = /* @__PURE__ */ new Map();
   const sorted = [...events].sort((a, b) => a.at === b.at ? a.id.localeCompare(b.id) : a.at.localeCompare(b.at));
   const setDeleted = (target, v) => {
@@ -448,7 +502,14 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
       }
       case "front": {
         const when2 = str(e.when) || e.at;
-        fronts.set(e.id, { id: e.id, who: strs(e.who), when: when2, at: e.at, dev: e.dev, deleted: false });
+        const f = { id: e.id, who: strs(e.who), when: when2, at: e.at, dev: e.dev, deleted: false };
+        if (e.src === "pk") {
+          f.src = "pk";
+          f.pk = str(e.pk).toLowerCase();
+          f.pkWho = strs(e.pkWho).map((u) => u.toLowerCase());
+          s.pkKnown.add(pkId(f.pk || e.id));
+        }
+        if (!(f.src === "pk" && fronts.has(e.id))) fronts.set(e.id, f);
         if (when2 > s.lastAt) s.lastAt = when2;
         break;
       }
@@ -487,7 +548,10 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
         const fields = (_c = e.fields) != null ? _c : {};
         const fr = fronts.get(str(e.target));
         if (fr) {
-          if (Array.isArray(fields.who)) fr.who = strs(fields.who);
+          if (Array.isArray(fields.who)) {
+            fr.who = strs(fields.who);
+            fr.whoEdited = true;
+          }
           if (typeof fields.when === "string" && !isNaN(Date.parse(fields.when))) fr.when = fields.when;
         }
         const h = s.handoffs.get(str(e.target));
@@ -538,6 +602,28 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
         else s.pkLinks.delete(member);
         break;
       }
+      case "pkconfig": {
+        const c = s.pkConfig;
+        const wasSend = c.send;
+        if (typeof e.receive === "boolean") {
+          if (e.receive && !c.receiveFrom) c.receiveFrom = e.at;
+          c.receive = e.receive;
+        }
+        if (typeof e.send === "boolean") {
+          if (e.send && !wasSend) c.sendOn.push({ from: e.at, to: "" });
+          if (!e.send && wasSend && c.sendOn.length) c.sendOn[c.sendOn.length - 1].to = e.at;
+          c.send = e.send;
+        }
+        break;
+      }
+      case "pkswitch": {
+        const target = str(e.target);
+        const pk = str(e.pk).toLowerCase();
+        if (!target) break;
+        if (!pkSent.has(target) || pk) pkSent.set(target, pk);
+        if (pk) s.pkKnown.add(pkId(pk));
+        break;
+      }
       case "terms": {
         const t = (_f = e.terms) != null ? _f : {};
         for (const k of Object.keys(DEFAULT_TERMS)) {
@@ -548,6 +634,33 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
       default:
         break;
     }
+  }
+  for (const [target, pk] of pkSent) {
+    const f = fronts.get(target);
+    if (f && f.src !== "pk") f.pk = pk;
+  }
+  const sentIds = new Set([...pkSent.values()].filter(Boolean).map(pkId));
+  const local = [...fronts.values()].filter((f) => f.src !== "pk");
+  for (const f of [...fronts.values()]) {
+    if (f.src !== "pk") continue;
+    if (sentIds.has(pkId(f.pk || f.id))) {
+      fronts.delete(f.id);
+      continue;
+    }
+    const t = Date.parse(f.when);
+    const echo = local.find((c) => {
+      var _a2;
+      if (c.pk && pkId(c.pk) !== pkId(f.pk || f.id)) return false;
+      if (Math.abs(Date.parse(c.when) - t) > ECHO_MS) return false;
+      const m = pkMembersOf(c.who, s.pkLinks);
+      return m !== null && sameSet(m, (_a2 = f.pkWho) != null ? _a2 : []);
+    });
+    if (echo) {
+      fronts.delete(f.id);
+      if (!echo.pk) echo.pk = f.pk || f.id;
+      continue;
+    }
+    if (!f.whoEdited) f.who = whoFromPk((_g = f.pkWho) != null ? _g : [], s.pkLinks);
   }
   s.fronts = [...fronts.values()].sort((a, b) => a.when === b.when ? a.at.localeCompare(b.at) : a.when.localeCompare(b.when));
   for (const m of s.members.values()) {
@@ -891,7 +1004,7 @@ function arrivalLines(s, day, now, comms) {
   out.push({
     key: "here",
     label: s.terms.fronting[0].toUpperCase() + s.terms.fronting.slice(1),
-    text: front ? `${namesOf(s, front.who)} \xB7 logged ${ago(front.when, now)}` : "Nobody logged yet"
+    text: front ? `${namesOf(s, front.who)} \xB7 ${front.src === "pk" ? "from Discord" : "logged"} ${ago(front.when, now)}` : "Nobody logged yet"
   });
   const here = (_a = front == null ? void 0 : front.who) != null ? _a : [];
   const seen = /* @__PURE__ */ new Set();
@@ -946,6 +1059,40 @@ function blockId(id) {
 }
 function frontLine(s, f) {
   return `- ${localTime(f.when)} ${s.terms.fronting}: ${namesOf(s, f.who)} ${blockId(f.id)}`;
+}
+var RUN_GAP_MS = 10 * 60 * 1e3;
+function importRuns(s, now) {
+  const live = s.fronts.filter((f) => !f.deleted);
+  const runs = [];
+  let cur = null;
+  for (const f of live) {
+    if (f.src !== "pk") {
+      if (cur) cur.closed = true;
+      cur = null;
+      continue;
+    }
+    const last = cur == null ? void 0 : cur.fronts[cur.fronts.length - 1];
+    if (cur && last && Date.parse(f.when) - Date.parse(last.when) < RUN_GAP_MS) {
+      cur.fronts.push(f);
+      continue;
+    }
+    if (cur) cur.closed = true;
+    cur = { id: f.id, dev: f.dev, at: f.at, fronts: [f], closed: false };
+    runs.push(cur);
+  }
+  if (cur) {
+    const last = cur.fronts[cur.fronts.length - 1];
+    cur.closed = now.getTime() - Date.parse(last.when) >= RUN_GAP_MS;
+  }
+  return runs;
+}
+function runLine(s, r) {
+  const first = r.fronts[0];
+  const last = r.fronts[r.fronts.length - 1];
+  const who = [];
+  for (const f of r.fronts) for (const w of f.who) if (!who.includes(w)) who.push(w);
+  const span = r.fronts.length > 1 && localTime(last.when) !== localTime(first.when) ? `${localTime(first.when)}\u2013${localTime(last.when)}` : localTime(first.when);
+  return `- ${span} ${s.terms.fronting} (from Discord): ${namesOf(s, who)} ${blockId(r.id)}`;
 }
 function handoffLine(s, h) {
   if (h.held) return `- ${localTime(h.when)} handoff (held) ${blockId(h.id)}`;
@@ -1187,17 +1334,21 @@ function daySegments(s, date, now) {
   const start = new Date(y, m - 1, d);
   const end = new Date(y, m - 1, d + 1);
   const minOf = (iso) => Math.max(0, Math.min(1440, Math.round((new Date(iso).getTime() - start.getTime()) / 6e4)));
-  const segs = frontSpans(s, start, end, now).map((sp) => ({
-    kind: "front",
-    id: sp.frontId,
-    label: sp.who.length ? sp.who.map((id) => {
-      var _a;
-      return (_a = SPECIAL_LABEL[id]) != null ? _a : nameOf(s, id);
-    }).join(", ") : "Unknown",
-    who: sp.who,
-    startMin: minOf(sp.from),
-    endMin: minOf(sp.to)
-  }));
+  const segs = frontSpans(s, start, end, now).map((sp) => {
+    var _a;
+    return {
+      kind: "front",
+      id: sp.frontId,
+      label: sp.who.length ? sp.who.map((id) => {
+        var _a2;
+        return (_a2 = SPECIAL_LABEL[id]) != null ? _a2 : nameOf(s, id);
+      }).join(", ") : "Unknown",
+      who: sp.who,
+      fromPk: ((_a = s.fronts.find((f) => f.id === sp.frontId)) == null ? void 0 : _a.src) === "pk",
+      startMin: minOf(sp.from),
+      endMin: minOf(sp.to)
+    };
+  });
   for (const g of liveGaps(s)) {
     if (new Date(g.to) <= start || new Date(g.from) >= end) continue;
     segs.push({ kind: "gap", id: g.id, label: "Gap", who: [], startMin: minOf(g.from < start.toISOString() ? start.toISOString() : g.from), endMin: minOf(g.to > end.toISOString() ? end.toISOString() : g.to) });
@@ -1458,7 +1609,11 @@ function mirrorItems(s, device, now, days = WINDOW_DAYS, comms) {
   var _a, _b, _c;
   const since = new Date(now.getTime() - days * 864e5).toISOString();
   const items = [];
-  for (const f of s.fronts) if (!f.deleted && f.dev === device && f.at >= since) items.push({ id: f.id, date: localDate(f.when), time: localTime(f.when), line: frontLine(s, f) });
+  for (const f of s.fronts) if (!f.deleted && f.src !== "pk" && f.dev === device && f.at >= since) items.push({ id: f.id, date: localDate(f.when), time: localTime(f.when), line: frontLine(s, f) });
+  for (const r of importRuns(s, now)) {
+    const f = r.fronts[0];
+    if (r.closed && r.dev === device && r.at >= since) items.push({ id: r.id, date: localDate(f.when), time: localTime(f.when), line: runLine(s, r) });
+  }
   for (const h of s.handoffs.values()) if (!h.deleted && h.dev === device && h.at >= since) items.push({ id: h.id, date: localDate(h.when), time: localTime(h.when), line: handoffLine(s, h) });
   for (const g of s.gaps.values()) if (!g.deleted && g.dev === device && g.at >= since) items.push({ id: g.id, date: localDate(g.from), time: localTime(g.from), line: gapLine(g) });
   for (const r of (_a = comms == null ? void 0 : comms.toDaily) != null ? _a : []) {
@@ -2262,17 +2417,17 @@ function when(iso) {
   const today = localDate((/* @__PURE__ */ new Date()).toISOString());
   return localDate(iso) === today ? localTime(iso) : `${localDate(iso)} ${localTime(iso)}`;
 }
-function speakerPicker(el2, plugin, onChange) {
+function speakerPicker(el2, plugin, onChange, dkey) {
   const row = el2.createDiv({ cls: "cmn-speaker" });
   row.createSpan({ cls: "cmn-muted", text: "Writing as:" });
-  const cur = new Set(plugin.speaker());
+  const cur = new Set(dkey ? plugin.authorFor(dkey) : plugin.speaker());
   for (const m of activeMembers(plugin.state)) {
     const b = row.createEl("button", { cls: "cmn-chip" + (cur.has(m.id) ? " is-on" : ""), text: m.name || "Unnamed" });
     if (m.color) tint(b, m.color);
     b.onclick = () => {
       if (cur.has(m.id)) cur.delete(m.id);
       else cur.add(m.id);
-      plugin.setSpeaker([...cur]);
+      plugin.setAuthor(dkey, [...cur]);
       onChange();
     };
   }
@@ -2320,7 +2475,8 @@ function renderChat(root, plugin, ui) {
   if (msgs.length === 0) thread.createEl("p", { cls: "cmn-muted", text: "Nothing here yet." });
   for (const m of msgs) renderMessage(thread, plugin, ui, m);
   const comp = root.createDiv({ cls: "cmn-card cmn-compose" });
-  speakerPicker(comp, plugin, ui.rerender);
+  const dkey = `chat:${ch.id}`;
+  speakerPicker(comp, plugin, ui.rerender, dkey);
   if (ui.replyTo) {
     const r = c.messages.get(ui.replyTo);
     const q = comp.createDiv({ cls: "cmn-quote" });
@@ -2331,8 +2487,8 @@ function renderChat(root, plugin, ui) {
     };
   }
   const ta = comp.createEl("textarea", { cls: "cmn-input", attr: { rows: "3", placeholder: `Message #${ch.name}` } });
-  const dkey = `chat:${ch.id}`;
   plugin.drafts.bind(ta, dkey);
+  plugin.pinAuthor(ta, dkey);
   const file = comp.createEl("input", { attr: { type: "file", accept: "image/*", multiple: "" } });
   let held = plugin.drafts.get(`${dkey}:held`) === "1";
   new import_obsidian30.Setting(comp).setName("Hold it").setDesc("Behind a tap for everyone; never in previews or search. Not encryption.").addToggle((t) => t.setValue(held).onChange((v) => {
@@ -2352,8 +2508,9 @@ function renderChat(root, plugin, ui) {
         new import_obsidian30.Notice(`Couldn't save ${f.name}: ${e.message}`);
       }
     }
-    await plugin.record("msg", { channel: ch.id, by: plugin.speaker(), text, replyTo: ui.replyTo, images, held });
+    await plugin.record("msg", { channel: ch.id, by: plugin.authorFor(dkey), text, replyTo: ui.replyTo, images, held });
     plugin.drafts.clear(dkey);
+    plugin.drafts.clear(`${dkey}:by`);
     plugin.drafts.clear(`${dkey}:held`);
     ui.replyTo = "";
     ui.rerender();
@@ -2451,7 +2608,7 @@ function renderLetters(root, plugin, ui) {
   }
   const comp = root.createDiv({ cls: "cmn-card cmn-compose" });
   comp.createEl("h4", { text: "Write a letter" });
-  speakerPicker(comp, plugin, ui.rerender);
+  speakerPicker(comp, plugin, ui.rerender, `letter:${who}`);
   const to = /* @__PURE__ */ new Set([who]);
   const toRow = comp.createDiv({ cls: "cmn-chips" });
   toRow.createSpan({ cls: "cmn-muted", text: "To:" });
@@ -2465,12 +2622,14 @@ function renderLetters(root, plugin, ui) {
   }
   const ta = comp.createEl("textarea", { cls: "cmn-input", attr: { rows: "4", placeholder: "Dear\u2026" } });
   plugin.drafts.bind(ta, `letter:${who}`);
+  plugin.pinAuthor(ta, `letter:${who}`);
   let held = false;
   new import_obsidian30.Setting(comp).setName("Hold it").addToggle((t) => t.onChange((v) => held = v));
   submit(comp.createEl("button", { cls: "mod-cta", text: "Send letter" }), async () => {
     if (!ta.value.trim() || to.size === 0) return;
-    await plugin.record("letter", { to: [...to], by: plugin.speaker(), text: ta.value.trim(), held });
+    await plugin.record("letter", { to: [...to], by: plugin.authorFor(`letter:${who}`), text: ta.value.trim(), held });
     plugin.drafts.clear(`letter:${who}`);
+    plugin.drafts.clear(`letter:${who}:by`);
     new import_obsidian30.Notice("Letter sent.");
     ui.rerender();
   });
@@ -2493,6 +2652,7 @@ function renderNotices(root, plugin, ui) {
   const comp = root.createDiv({ cls: "cmn-card cmn-compose" });
   const ta = comp.createEl("textarea", { cls: "cmn-input", attr: { rows: "2", placeholder: 'Short notice \u2014 e.g. "Bins go out Thursday"' } });
   plugin.drafts.bind(ta, "notice");
+  plugin.pinAuthor(ta, "notice");
   let until = (_a = plugin.drafts.get("notice:until")) != null ? _a : "";
   new import_obsidian30.Setting(comp).setName("Expires (optional)").addText((t) => {
     t.inputEl.type = "datetime-local";
@@ -2504,8 +2664,9 @@ function renderNotices(root, plugin, ui) {
   });
   submit(comp.createEl("button", { cls: "mod-cta", text: "Pin notice" }), async () => {
     if (!ta.value.trim()) return;
-    await plugin.record("notice", { text: ta.value.trim(), by: plugin.speaker(), until: until ? new Date(until).toISOString() : "" });
+    await plugin.record("notice", { text: ta.value.trim(), by: plugin.authorFor("notice"), until: until ? new Date(until).toISOString() : "" });
     plugin.drafts.clear("notice");
+    plugin.drafts.clear("notice:by");
     plugin.drafts.clear("notice:until");
     ui.rerender();
   });
@@ -2727,7 +2888,7 @@ async function renderJournal(root, plugin, ui, jui) {
   const comp = root.createDiv({ cls: "cmn-card cmn-compose" });
   comp.createEl("h3", { text: "Write an entry" });
   comp.createEl("p", { cls: "cmn-muted", text: "Goes into today's note with a small stamp of who and when." });
-  speakerPicker(comp, plugin, ui.rerender);
+  speakerPicker(comp, plugin, ui.rerender, "jentry");
   let section = (_b = plugin.drafts.get("jentry:section")) != null ? _b : "musing";
   let mood = (_c = plugin.drafts.get("jentry:mood")) != null ? _c : "";
   let energy = (_d = plugin.drafts.get("jentry:energy")) != null ? _d : "";
@@ -2741,6 +2902,7 @@ async function renderJournal(root, plugin, ui, jui) {
   });
   const ta = comp.createEl("textarea", { cls: "cmn-input", attr: { rows: "5", placeholder: "Anything." } });
   plugin.drafts.bind(ta, "jentry");
+  plugin.pinAuthor(ta, "jentry");
   const tplRow = comp.createDiv({ cls: "cmn-chips" });
   tplRow.createSpan({ cls: "cmn-muted", text: "Template:" });
   for (const t of [...plugin.journal.templates.values()].filter((x) => !x.deleted)) {
@@ -2748,6 +2910,7 @@ async function renderJournal(root, plugin, ui, jui) {
       ta.value = ta.value ? `${ta.value}
 ${t.body}` : t.body;
       plugin.drafts.set("jentry", ta.value);
+      ta.dispatchEvent(new Event("input"));
       ta.focus();
     };
   }
@@ -2779,8 +2942,8 @@ ${t.body}` : t.body;
     if (!ta.value.trim()) return;
     const text = ta.value;
     const tags = topics.value.split(",").map((t) => t.trim()).filter(Boolean);
-    await plugin.addJournalEntry({ section, text, by: plugin.speaker(), mood, energy, topics: tags, held });
-    for (const k of ["jentry", "jentry:topics", "jentry:section", "jentry:mood", "jentry:energy", "jentry:held"]) plugin.drafts.clear(k);
+    await plugin.addJournalEntry({ section, text, by: plugin.authorFor("jentry"), mood, energy, topics: tags, held });
+    for (const k of ["jentry", "jentry:by", "jentry:topics", "jentry:section", "jentry:mood", "jentry:energy", "jentry:held"]) plugin.drafts.clear(k);
     ui.rerender();
   });
   const tl = root.createDiv({ cls: "cmn-card" });
@@ -3518,6 +3681,7 @@ function renderHistory(root, plugin, hu, rerender) {
       const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
       row.createSpan({ cls: "cmn-line-label", text: `${hhmm(g.startMin)}\u2013${g.endMin >= 1440 ? "24:00" : hhmm(g.endMin)}` });
       row.createSpan({ text: g.kind === "gap" ? "Gap" : g.label });
+      if (g.fromPk) row.createSpan({ cls: "cmn-pk-tag", text: "from Discord" });
       row.onclick = () => editSegment(plugin, g.kind, g.id);
     }
   }
@@ -3537,7 +3701,7 @@ function editSegment(plugin, kind, id) {
   const f = s.fronts.find((x) => x.id === id);
   if (!f) return;
   const specials = Object.values(SPECIAL).map((v) => ({ id: v, label: SPECIAL_LABEL[v] }));
-  new ActionsModal(plugin, f.who.map((w) => nameOf(s, w)).join(", ") || "Unknown", `Started ${localDate(f.when)} ${localTime(f.when)}. Corrections keep the earlier version in the log.`, [
+  new ActionsModal(plugin, f.who.map((w) => nameOf(s, w)).join(", ") || "Unknown", `Started ${localDate(f.when)} ${localTime(f.when)}${f.src === "pk" ? " (from Discord: a proxied message, which doesn't always mean fronting)" : ""}. Corrections keep the earlier version in the log.`, [
     { label: "Change who", run: () => new PickModal(plugin, "Who was here?", async ([m]) => void await plugin.record("edit", { target: id, fields: { who: [m] } }), specials).open() },
     { label: "Add someone (co-fronting)", run: () => new PickModal(plugin, "Who else?", async ([m]) => void await plugin.record("edit", { target: id, fields: { who: [...f.who.filter((w) => !w.startsWith("?")), m] } })).open() },
     { label: "Change start time", run: () => new WhenModal(plugin, f.when, (iso) => plugin.record("edit", { target: id, fields: { when: iso } }).then(() => {
@@ -3856,6 +4020,10 @@ var PkError = class extends Error {
     this.name = "PkError";
   }
 };
+function isSwitch(v) {
+  const x = v;
+  return !!x && typeof x === "object" && typeof x.id === "string" && typeof x.timestamp === "string" && !isNaN(Date.parse(x.timestamp)) && Array.isArray(x.members);
+}
 function scrub(text, token) {
   let out = String(text != null ? text : "");
   const t = token.trim();
@@ -3885,6 +4053,22 @@ var PkClient = class {
     const list = await this.request("GET", "/systems/@me/members");
     if (!Array.isArray(list)) throw new PkError("bad-response", "PluralKit sent an unexpected member list.");
     return list.filter((m) => !!m && typeof m === "object" && typeof m.uuid === "string" && typeof m.id === "string");
+  }
+  /** Up to `limit` switches (max 100), newest first, strictly before `before`.
+   * Throws on anything that isn't a clean list, so a partial answer is never
+   * mistaken for "no switches". */
+  async getSwitches(before, limit = 100) {
+    const q = [`limit=${Math.max(1, Math.min(100, limit))}`];
+    if (before) q.push(`before=${encodeURIComponent(before)}`);
+    const list = await this.request("GET", `/systems/@me/switches?${q.join("&")}`);
+    if (!Array.isArray(list) || !list.every(isSwitch)) throw new PkError("bad-response", "PluralKit sent an unexpected switch list.");
+    return list.map((x) => ({ id: x.id, timestamp: x.timestamp, members: x.members.filter((m) => typeof m === "string") }));
+  }
+  /** Log a switch. `members` empty = switch-out. */
+  async postSwitch(members, timestamp) {
+    const r = await this.request("POST", "/systems/@me/switches", { members, timestamp });
+    if (!isSwitch(r)) throw new PkError("bad-response", "PluralKit didn't confirm the switch.");
+    return r;
   }
   /** Paced, retried request. Throws PkError with a scrubbed message. */
   async request(method, path, body) {
@@ -4013,16 +4197,96 @@ function pkNotes(sys, settings) {
     lines.push("PluralKit doesn't log a switch when you proxy, so proxying in Discord won't show up in Commons. To turn it on, send this in Discord: pk;config proxy switch new");
   return { frontPublic, lines, proxySwitch };
 }
+function memberIndex(members) {
+  const m = /* @__PURE__ */ new Map();
+  for (const p of members) {
+    const u = p.uuid.toLowerCase();
+    m.set(u, u);
+    m.set(p.id.toLowerCase(), u);
+  }
+  return m;
+}
+function switchMembers(sw, index) {
+  var _a;
+  const out = [];
+  for (const raw of sw.members) {
+    const u = (_a = index.get(raw.toLowerCase())) != null ? _a : raw.toLowerCase();
+    if (!out.includes(u)) out.push(u);
+  }
+  return out;
+}
+function hasUnfamiliar(switches, index) {
+  return switches.some((sw) => sw.members.some((m) => !index.has(m.toLowerCase())));
+}
+function reachedKnown(s, page) {
+  if (page.length === 0) return true;
+  const oldest = page[page.length - 1];
+  return s.pkKnown.has(pkId(oldest.id)) || !!s.pkConfig.receiveFrom && oldest.timestamp <= s.pkConfig.receiveFrom;
+}
+function planReceive(s, switches, index, device, now) {
+  const from = s.pkConfig.receiveFrom;
+  if (!from) return [];
+  const sorted = [...switches].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  let startAt = 0;
+  for (let i = 0; i < sorted.length; i++) if (Date.parse(sorted[i].timestamp) <= Date.parse(from)) startAt = i;
+  const local = s.fronts.filter((f) => f.src !== "pk");
+  const out = [];
+  for (const sw of sorted.slice(startAt)) {
+    const id = pkId(sw.id);
+    if (!id || s.pkKnown.has(id)) continue;
+    const pkWho = switchMembers(sw, index);
+    const when2 = new Date(Date.parse(sw.timestamp)).toISOString();
+    const t = Date.parse(when2);
+    const echo = local.some((c) => {
+      if (c.pk) return pkId(c.pk) === id;
+      const m = pkMembersOf(c.who, s.pkLinks);
+      return Math.abs(Date.parse(c.when) - t) <= ECHO_MS && m !== null && m.length === pkWho.length && m.every((x) => pkWho.includes(x));
+    });
+    if (echo) continue;
+    out.push({ v: 1, id, t: "front", at: when2, dev: device, who: whoFromPk(pkWho, s.pkLinks), when: when2, src: "pk", pk: sw.id.toLowerCase(), pkWho, seenAt: now.toISOString() });
+  }
+  return out;
+}
+function sendPlan(s, f) {
+  var _a;
+  const real = f.who.filter((w) => !w.startsWith("?"));
+  const unlinked = real.filter((w) => !s.pkLinks.has(w));
+  if (unlinked.length) return { kind: "hold", unlinked };
+  if (real.length === 0) return f.who.includes(SPECIAL.nobody) ? { kind: "send", members: [] } : { kind: "skip" };
+  return { kind: "send", members: (_a = pkMembersOf(f.who, s.pkLinks)) != null ? _a : [] };
+}
+var OTHER_DEVICE_AFTER_MS = 10 * 60 * 1e3;
+function inSendWindow(s, at) {
+  return s.pkConfig.sendOn.some((w) => at >= w.from && (!w.to || at < w.to));
+}
+function waitingToSend(s, device, now, skip = /* @__PURE__ */ new Set()) {
+  if (!s.pkConfig.send) return [];
+  return s.fronts.filter((f) => f.src !== "pk" && !f.deleted && f.pk === void 0 && !skip.has(f.id) && inSendWindow(s, f.at)).filter((f) => f.dev === device || now.getTime() - Date.parse(f.at) >= OTHER_DEVICE_AFTER_MS).map((front) => ({ front, plan: sendPlan(s, front) })).filter((w) => w.plan.kind !== "skip").sort((a, b) => a.front.when === b.front.when ? a.front.at.localeCompare(b.front.at) : a.front.when.localeCompare(b.front.when));
+}
+function matchSwitch(f, members, recent, index) {
+  var _a;
+  const t = Date.parse(f.when);
+  return (_a = recent.find((sw) => Math.abs(Date.parse(sw.timestamp) - t) <= ECHO_MS && sameMembers(switchMembers(sw, index), members))) != null ? _a : null;
+}
+function sameMembers(a, b) {
+  return a.length === b.length && a.every((x) => b.includes(x));
+}
+function holdText(s, unlinked) {
+  return `waiting: link ${unlinked.map((id) => nameOf(s, id)).join(", ")} to send`;
+}
 
 // src/pk/ui.ts
 function pkSettings(containerEl, plugin, redraw) {
+  var _a;
   const pk = plugin.pk;
   containerEl.createEl("h3", { text: "PluralKit" });
   containerEl.createEl("p", {
     cls: "setting-item-description",
-    text: "Connect to PluralKit to link its members to yours. For now Commons only reads from PluralKit: nothing is sent to it. Syncing switches comes in a later update, and will be off until you turn it on."
+    text: "Connect to PluralKit to share who's fronting both ways. Only switches are ever sent: handoffs, gaps, notes, journal, chat, letters, maps and profiles never leave the vault."
   });
-  if (!pk.connected()) {
+  const paused = pk.connected() && !!((_a = plugin.pkSync.status()) == null ? void 0 : _a.paused);
+  if (!pk.connected() || paused) {
+    if (paused) containerEl.createEl("p", { cls: "setting-item-description cmn-pk-error", text: "Sync is paused: PluralKit didn't accept the token. Nothing waiting is lost. Paste a new one (pk;token) to carry on." });
     let token = "";
     new import_obsidian35.Setting(containerEl).setName("Token").setDesc("Send pk;token to PluralKit in Discord and paste what it gives you. It's kept on this device only and never written into the vault, so connect each device once.").addText((t) => {
       t.inputEl.type = "password";
@@ -4034,6 +4298,8 @@ function pkSettings(containerEl, plugin, redraw) {
         try {
           const r = await pk.connect(token);
           token = "";
+          plugin.pkSync.resetStatus();
+          void plugin.syncPk();
           new import_obsidian35.Notice(`Commons: connected to PluralKit${r.system.name ? ` (${r.system.name})` : ""}.`);
         } catch (e) {
           new import_obsidian35.Notice(`Commons: couldn't connect. ${e instanceof PkError ? e.message : "Something went wrong."}`, 8e3);
@@ -4041,20 +4307,60 @@ function pkSettings(containerEl, plugin, redraw) {
         redraw();
       })
     );
-    return;
+    if (!paused) return;
   }
   const st = pk.status();
   const box = containerEl.createDiv({ cls: "setting-item-description cmn-pk-status" });
   if (st) {
     box.createDiv({ text: `System: ${st.systemName || "(no name)"} \xB7 ${st.memberCount} member${st.memberCount === 1 ? "" : "s"} in PluralKit` });
     box.createDiv({ text: `Last checked: ${st.checkedAt ? ago(st.checkedAt, /* @__PURE__ */ new Date()) : "never"}` });
-    box.createDiv({ text: `Waiting to send: nothing. Sending isn't part of this version.` });
+    const waiting = waitingToSend(plugin.state, plugin.store.device(), /* @__PURE__ */ new Date(864e13));
+    const held = waiting.filter((w) => w.plan.kind === "hold");
+    box.createDiv({ text: `Waiting to send: ${waiting.length ? `${waiting.length}${held.length ? ` (${held.length} need a link first)` : ""}` : "nothing"}` });
+    const sy = plugin.pkSync.status();
+    if (sy) box.createDiv({ text: `Last sync: ${ago(sy.at, /* @__PURE__ */ new Date())}${sy.imported || sy.sent ? ` \xB7 ${sy.imported} in, ${sy.sent} out` : ""}` });
+    if (sy == null ? void 0 : sy.error) box.createDiv({ cls: "cmn-pk-error", text: `Sync problem: ${sy.error}` });
+    for (const w of held.slice(0, 5)) if (w.plan.kind === "hold") box.createDiv({ cls: "cmn-pk-note", text: `${localDate(w.front.when)} ${localTime(w.front.when)}: ${holdText(plugin.state, w.plan.unlinked)}` });
     if (st.error) box.createDiv({ cls: "cmn-pk-error", text: `Last problem: ${st.error}` });
     const notes = pkNotes({ id: "", uuid: "", name: st.systemName, privacy: { front_privacy: st.frontPrivacy, front_history_privacy: st.frontHistoryPrivacy } }, { proxy_switch: st.proxySwitch });
     box.createDiv({ text: `Log a switch when proxying (PluralKit setting): ${notes.proxySwitch}` });
     for (const l of notes.lines) box.createDiv({ cls: "cmn-pk-note", text: l });
   }
-  new import_obsidian35.Setting(containerEl).addButton(
+  const cfg = plugin.state.pkConfig;
+  new import_obsidian35.Setting(containerEl).setName("Receive switches from PluralKit").setDesc(`Switches logged in Discord (including by proxying, if PluralKit logs those) show up here, marked "from Discord". Starts from the current switch; older history isn't brought in. Applies to every device.`).addToggle((t) => t.setValue(cfg.receive).onChange(async (v) => {
+    if (v === plugin.state.pkConfig.receive) return;
+    await plugin.setPkConfig({ receive: v });
+    redraw();
+  }));
+  new import_obsidian35.Setting(containerEl).setName("Send switches to PluralKit").setDesc("Who's here, set in Commons from now on, is logged in PluralKit too, with its original time. Only linked members are sent; anyone not linked holds that entry until they are. Turning this off and on again doesn't send what was logged while it was off. Applies to every device.").addToggle((t) => t.setValue(cfg.send).onChange(async (v) => {
+    if (v === plugin.state.pkConfig.send) return;
+    const publicFront = !!st && (st.frontPrivacy === "public" || st.frontHistoryPrivacy === "public");
+    if (v && publicFront && !await confirmModal(plugin, "Send switches to a public front?", "In PluralKit, who's fronting or your switch history is public: anyone with your system ID can look it up. Switches sent from Commons will be visible there too.", "Send anyway")) {
+      t.setValue(false);
+      return;
+    }
+    await plugin.setPkConfig({ send: v });
+    redraw();
+  }));
+  const conflicts = plugin.pkSync.conflicts();
+  if (conflicts.length) {
+    containerEl.createEl("h4", { text: "Couldn't send" });
+    containerEl.createEl("p", { cls: "setting-item-description", text: "PluralKit already has a different switch at exactly these times. Commons won't move the time to get around it." });
+    for (const c of conflicts)
+      new import_obsidian35.Setting(containerEl).setName(`${localDate(c.when)} ${localTime(c.when)}`).addButton((b) => b.setButtonText("Keep in Commons only").onClick(async () => {
+        await plugin.record("pkswitch", { target: c.front, pk: "", settled: "kept-local" });
+        plugin.pkSync.setConflicts(plugin.pkSync.conflicts().filter((x) => x.front !== c.front));
+        redraw();
+      })).addButton((b) => b.setButtonText("Try again").onClick(() => {
+        plugin.pkSync.setConflicts(plugin.pkSync.conflicts().filter((x) => x.front !== c.front));
+        void plugin.syncPk(true).then(redraw);
+      }));
+  }
+  new import_obsidian35.Setting(containerEl).addButton((b) => b.setButtonText("Sync now").onClick(async () => {
+    b.setDisabled(true).setButtonText("Syncing\u2026");
+    await plugin.syncPk(true);
+    redraw();
+  })).addButton(
     (b) => b.setButtonText("Check now").onClick(async () => {
       b.setDisabled(true).setButtonText("Checking\u2026");
       try {
@@ -4067,6 +4373,7 @@ function pkSettings(containerEl, plugin, redraw) {
   ).addButton((b) => b.setButtonText("Link members\u2026").setCta().onClick(() => new PkLinkModal(plugin, redraw).open())).addButton(
     (b) => b.setButtonText("Disconnect").setWarning().onClick(() => {
       pk.disconnect();
+      plugin.pkSync.resetStatus();
       new import_obsidian35.Notice("Commons: disconnected from PluralKit on this device. Links and history are kept.");
       redraw();
     })
@@ -4188,6 +4495,27 @@ var PkCopyModal = class extends import_obsidian35.Modal {
     this.after();
   }
 };
+function confirmModal(plugin, title, text, yes) {
+  return new Promise((resolve) => {
+    let done = false;
+    const m = new class extends import_obsidian35.Modal {
+      onOpen() {
+        scopeEl(this.contentEl);
+        this.titleEl.setText(title);
+        this.contentEl.createEl("p", { text });
+        new import_obsidian35.Setting(this.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => this.close())).addButton((b) => b.setButtonText(yes).setWarning().onClick(() => {
+          done = true;
+          this.close();
+        }));
+      }
+      onClose() {
+        this.contentEl.empty();
+        resolve(done);
+      }
+    }(plugin.app);
+    m.open();
+  });
+}
 
 // src/settings.ts
 var CommonsSettingTab = class extends import_obsidian36.PluginSettingTab {
@@ -4368,6 +4696,145 @@ async function fetchAvatar(url, userAgent) {
   }
 }
 
+// src/pk/engine.ts
+var SYNC_KEY = "commons:pk:sync";
+var CONFLICTS_KEY = "commons:pk:conflicts";
+var MAX_PAGES = 30;
+var PkSync = class {
+  constructor(client, connected, host, local) {
+    this.client = client;
+    this.connected = connected;
+    this.host = host;
+    this.local = local;
+    this.index = null;
+    this.running = null;
+    this.again = false;
+  }
+  status() {
+    try {
+      const v = this.local.loadLocalStorage(SYNC_KEY);
+      return v && typeof v === "object" ? v : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  conflicts() {
+    try {
+      const v = this.local.loadLocalStorage(CONFLICTS_KEY);
+      return Array.isArray(v) ? v : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  setConflicts(list) {
+    this.local.saveLocalStorage(CONFLICTS_KEY, list.length ? list : null);
+  }
+  /** Forget a pause/error (after a new token). The queue is untouched. */
+  resetStatus() {
+    this.local.saveLocalStorage(SYNC_KEY, null);
+    this.index = null;
+  }
+  /** Run a pass, or join the one in flight (and run once more after it). */
+  run() {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      let r;
+      do {
+        this.again = false;
+        r = await this.pass();
+      } while (this.again && !r.error);
+      return r;
+    })().finally(() => this.running = null);
+    return this.running;
+  }
+  async pass() {
+    var _a;
+    const res = { imported: 0, sent: 0, error: "" };
+    const cfg = this.host.state().pkConfig;
+    if (!this.connected() || ((_a = this.status()) == null ? void 0 : _a.paused) || !cfg.receive && !cfg.send) return res;
+    const c = this.client();
+    try {
+      if (!this.index) this.index = memberIndex(await c.getMembers());
+      const first = await c.getSwitches(void 0, 100);
+      const all = [...first];
+      if (cfg.receive) {
+        let page = first;
+        for (let n = 1; n < MAX_PAGES && page.length === 100 && !reachedKnown(this.host.state(), page); n++) {
+          page = await c.getSwitches(page[page.length - 1].timestamp, 100);
+          all.push(...page);
+        }
+        if (hasUnfamiliar(all, this.index)) this.index = memberIndex(await c.getMembers());
+        const events = planReceive(this.host.state(), all, this.index, this.host.device(), this.host.now());
+        if (events.length) {
+          await this.host.record(events);
+          res.imported = events.length;
+        }
+      }
+      if (cfg.send) res.sent = await this.send(c, first);
+    } catch (e) {
+      res.error = e instanceof Error ? e.message : "Something went wrong.";
+      this.save({ error: res.error, paused: e instanceof PkError && e.kind === "auth", imported: res.imported, sent: res.sent });
+      return res;
+    }
+    this.save({ error: "", paused: false, imported: res.imported, sent: res.sent });
+    return res;
+  }
+  async send(c, recent) {
+    var _a;
+    let sent = 0;
+    const conflicts = this.conflicts();
+    const skip = new Set(conflicts.map((x) => x.front));
+    const index = this.index;
+    for (const w of waitingToSend(this.host.state(), this.host.device(), this.host.now(), skip)) {
+      if (w.plan.kind !== "send") continue;
+      const f = w.front;
+      const members = w.plan.members;
+      const match = matchSwitch(f, members, recent, index);
+      if (match) {
+        await this.host.record([this.link(f.id, match.id)]);
+        continue;
+      }
+      try {
+        const sw = await c.postSwitch(members, f.when);
+        recent.unshift(sw);
+        await this.host.record([this.link(f.id, sw.id)]);
+        sent++;
+      } catch (e) {
+        if (!(e instanceof PkError)) throw e;
+        if (e.code === 40004) {
+          await this.host.record([this.link(f.id, "", "same-as-current")]);
+          continue;
+        }
+        if (e.code === 40005) {
+          const there = (await c.getSwitches(new Date(Date.parse(f.when) + 1).toISOString(), 5)).find((x) => Date.parse(x.timestamp) === Date.parse(f.when));
+          if (there && sameMembers(switchMembers(there, index), members)) {
+            await this.host.record([this.link(f.id, there.id)]);
+          } else {
+            conflicts.push({ front: f.id, pk: (_a = there == null ? void 0 : there.id) != null ? _a : "", when: f.when });
+            this.setConflicts(conflicts);
+          }
+          continue;
+        }
+        throw e;
+      }
+    }
+    return sent;
+  }
+  link(target, pk, settled) {
+    const now = this.host.now().toISOString();
+    return { v: 1, id: newId(), t: "pkswitch", at: now, dev: this.host.device(), target, pk: pk.toLowerCase(), ...settled ? { settled } : {} };
+  }
+  save(p) {
+    try {
+      this.local.saveLocalStorage(SYNC_KEY, { at: this.host.now().toISOString(), ...p });
+    } catch (e) {
+    }
+  }
+};
+
 // src/main.ts
 var DEFAULTS = { folder: "Commons", offerHandoffOnSwitch: true };
 var CommonsPlugin = class extends import_obsidian38.Plugin {
@@ -4420,6 +4887,20 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     this.store = new CommonsStore(this.app, () => this.settings.folder);
     this.drafts = new Drafts(this.app);
     this.pk = new PkConnection(this.app, obsidianTransport, this.userAgent());
+    this.pkSync = new PkSync(
+      () => this.pk.client(),
+      () => this.pk.connected(),
+      {
+        state: () => this.state,
+        device: () => this.store.device(),
+        now: () => /* @__PURE__ */ new Date(),
+        record: async (events) => {
+          await this.store.record(events);
+          await this.reload();
+        }
+      },
+      this.app
+    );
     this.addRibbonIcon("users", "Open Commons", () => void this.openView());
     this.addCommand({ id: "open", name: "Open Commons", callback: () => void this.openView() });
     this.addCommand({ id: "set-here", name: "Set who's here", callback: () => this.openHere() });
@@ -4442,6 +4923,10 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
       else void this.openView();
     });
     this.addSettingTab(new CommonsSettingTab(this.app, this));
+    this.addCommand({ id: "pk-sync", name: "Sync with PluralKit now", callback: () => void this.syncPk(true) });
+    this.registerDomEvent(document, "visibilitychange", () => document.visibilityState === "visible" && void this.syncPk());
+    this.registerInterval(window.setInterval(() => document.visibilityState === "visible" && void this.syncPk(), 6e4));
+    this.app.workspace.onLayoutReady(() => window.setTimeout(() => void this.syncPk(), 3e3));
     const reload = (0, import_obsidian38.debounce)(() => void this.reload(), 400, true);
     this.registerEvent(this.app.vault.on("modify", (f) => this.store.isLogPath(f.path) && reload()));
     this.registerEvent(this.app.vault.on("create", (f) => this.store.isLogPath(f.path) && reload()));
@@ -4494,6 +4979,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     var _a;
     const before = currentFront(this.state);
     await this.record("front", { who, when: (when2 != null ? when2 : /* @__PURE__ */ new Date()).toISOString() });
+    if (this.state.pkConfig.send) void this.syncPk();
     const changed = !before || before.who.join() !== who.join();
     const prev = (_a = before == null ? void 0 : before.who.filter((id) => !id.startsWith("?"))) != null ? _a : [];
     if (changed && !when2 && prev.length && this.settings.offerHandoffOnSwitch) {
@@ -4531,6 +5017,30 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
   userAgent() {
     var _a, _b;
     return `Commons-Obsidian/${(_b = (_a = this.manifest) == null ? void 0 : _a.version) != null ? _b : "0"}`;
+  }
+  /** One PluralKit pass (if connected and Receive or Send is on). Never throws. */
+  async syncPk(loud = false) {
+    var _a, _b;
+    if (!((_a = this.pk) == null ? void 0 : _a.connected())) {
+      if (loud) new import_obsidian38.Notice("Commons: PluralKit isn't connected on this device (Settings \u2192 Commons).");
+      return;
+    }
+    const c = this.state.pkConfig;
+    if (!c.receive && !c.send) {
+      if (loud) new import_obsidian38.Notice("Commons: turn on Receive or Send in Settings \u2192 Commons \u2192 PluralKit first.");
+      return;
+    }
+    if ((_b = this.pkSync.status()) == null ? void 0 : _b.paused) {
+      if (loud) new import_obsidian38.Notice("Commons: PluralKit sync is paused until a new token is connected (Settings \u2192 Commons).");
+      return;
+    }
+    const r = await this.pkSync.run();
+    if (loud) new import_obsidian38.Notice(r.error ? `Commons: ${r.error}` : `Commons: synced with PluralKit${r.imported || r.sent ? ` (${r.imported} in, ${r.sent} out)` : ""}.`);
+  }
+  /** Turn Receive / Send on or off for every device (synced through the log). */
+  async setPkConfig(c) {
+    await this.record("pkconfig", c);
+    void this.syncPk();
   }
   /** Link a member to a PluralKit member UUID ("" unlinks). */
   async linkPk(memberId, uuid) {
@@ -4585,6 +5095,22 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     } catch (e) {
     }
     return ((_b = (_a = currentFront(this.state)) == null ? void 0 : _a.who) != null ? _b : []).filter((id) => !id.startsWith("?"));
+  }
+  /** Who a draft is signed by. Fixed when the composer first gets text, so a
+   * switch (say, from Discord) can't re-sign a half-written entry. */
+  authorFor(dkey) {
+    return draftAuthor(this.drafts, dkey, (id) => this.state.members.has(id), this.speaker());
+  }
+  /** Pin the author of `dkey` once `el` has text (and let it go when emptied). */
+  pinAuthor(el2, dkey) {
+    const pin = () => pinDraftAuthor(this.drafts, dkey, el2.value, () => this.speaker());
+    pin();
+    el2.addEventListener("input", pin);
+  }
+  /** Change who a draft is signed by (the "Writing as" chips). */
+  setAuthor(dkey, ids) {
+    this.setSpeaker(ids);
+    if (dkey && this.drafts.get(`${dkey}:by`) !== void 0) this.drafts.set(`${dkey}:by`, JSON.stringify(ids));
   }
   setSpeaker(ids) {
     try {
@@ -4679,6 +5205,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     new HandoffModal(this, by != null ? by : ((_a = f == null ? void 0 : f.who) != null ? _a : []).filter((id) => !id.startsWith("?"))).open();
   }
   async openView() {
+    void this.syncPk();
     const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMONS)[0];
     const leaf = existing != null ? existing : this.app.workspace.getLeaf(true);
     if (!existing) await leaf.setViewState({ type: VIEW_TYPE_COMMONS, active: true });

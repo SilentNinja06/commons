@@ -126,3 +126,4 @@ body.is-mobile .cmn-zoom { display: none; }
 .cmn-pk-status { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; }
 .cmn-pk-error { color: var(--text-error); }
 .cmn-pk-note { border-left: 3px solid var(--background-modifier-border); padding-left: 8px; }
+.cmn-pk-tag { margin-left: 8px; font-size: 0.8em; color: var(--text-muted); border: 1px solid var(--background-modifier-border); border-radius: 999px; padding: 0 6px; }
