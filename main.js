@@ -28,7 +28,7 @@ __export(main_exports, {
   default: () => CommonsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian38 = require("obsidian");
+var import_obsidian39 = require("obsidian");
 
 // ../../packages/ui/dist/constants.js
 var CLS = "mrd";
@@ -323,6 +323,34 @@ var CommonsStore = class {
       else throw e;
     }
   }
+  /**
+   * Copy every log file, byte for byte, to `<folder>/snapshots/<name>/`
+   * (outside the log folder, so it is never read as entries). Throws on any
+   * failure so a migration can abort before writing. Returns the files copied.
+   */
+  async snapshotLogs(name, extra = {}) {
+    const root = this.logRoot() + "/";
+    const dir = (0, import_obsidian4.normalizePath)(`${this.folder()}/snapshots/${name}`);
+    const files = this.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(root));
+    const done = [];
+    for (const f of files) {
+      const raw = await this.app.vault.read(f);
+      const dest = (0, import_obsidian4.normalizePath)(`${dir}/${f.path.slice(root.length)}`);
+      await this.ensureFolder(dest.split("/").slice(0, -1).join("/"));
+      if (this.app.vault.getAbstractFileByPath(dest)) throw new Error(`snapshot already has ${dest}`);
+      await this.app.vault.create(dest, raw);
+      const back = this.app.vault.getAbstractFileByPath(dest);
+      if (!(back instanceof import_obsidian4.TFile) || await this.app.vault.read(back) !== raw) throw new Error(`snapshot copy of ${f.path} didn't match`);
+      done.push(dest);
+    }
+    for (const [n, text] of Object.entries(extra)) {
+      const dest = (0, import_obsidian4.normalizePath)(`${dir}/${n}`);
+      await this.ensureFolder(dir);
+      await this.app.vault.create(dest, text);
+      done.push(dest);
+    }
+    return done;
+  }
   async ensureFolder(dir) {
     const parts = (0, import_obsidian4.normalizePath)(dir).split("/");
     for (let i = 1; i <= parts.length; i++) {
@@ -509,6 +537,7 @@ function fold(events, now = /* @__PURE__ */ new Date()) {
           f.pk = str(e.pk).toLowerCase();
           f.pkWho = strs(e.pkWho).map((u) => u.toLowerCase());
           f.pkSeen = { pkWho: [...f.pkWho], when: when2 };
+          if (typeof e.hist === "string" && e.hist) f.hist = e.hist;
           s.pkKnown.add(pkId(f.pk || e.id));
         }
         if (!(f.src === "pk" && fronts.has(e.id))) fronts.set(e.id, f);
@@ -1083,7 +1112,7 @@ function handoffSummary(s, h) {
   ].filter(Boolean);
   return `${h.by.length ? `From ${namesOf(s, h.by)}` : "Unsigned"}${h.to.length ? ` for ${namesOf(s, h.to)}` : ""}: ${parts.join("; ") || "(no details)"}`;
 }
-function arrivalLines(s, day, now, comms) {
+function arrivalLines(s, day2, now, comms) {
   var _a, _b;
   const out = [];
   const front = currentFront(s);
@@ -1114,26 +1143,26 @@ function arrivalLines(s, day, now, comms) {
     const waiting = [...comms.polls.values()].filter((p) => pollOpen(p, now) && here.some((m) => !m.startsWith("?") && !p.votes.has(m)));
     if (waiting.length) out.push({ key: "polls", label: "Polls", text: `${waiting.length} open poll${waiting.length === 1 ? "" : "s"} you haven't answered: ${waiting.map((p) => p.question).slice(0, 2).join(" \xB7 ")}` });
   }
-  if (day.nextAgenda) out.push({ key: "agenda", label: "Next", text: `${day.nextAgenda.time} ${day.nextAgenda.summary}` });
-  const due = ((_b = day.directives) != null ? _b : []).filter((d) => !d.done);
+  if (day2.nextAgenda) out.push({ key: "agenda", label: "Next", text: `${day2.nextAgenda.time} ${day2.nextAgenda.summary}` });
+  const due = ((_b = day2.directives) != null ? _b : []).filter((d) => !d.done);
   if (due.length) {
     const shown = due.slice(0, 3).map((d) => d.text);
     out.push({ key: "tasks", label: "Today", text: shown.join(" \xB7 ") + (due.length > 3 ? ` \xB7 +${due.length - 3} more` : "") });
   }
   const body = [];
-  if (day.lastMeal) {
-    const when2 = day.lastMeal.date === localDate(now.toISOString()) ? day.lastMeal.time : `${day.lastMeal.date} ${day.lastMeal.time}`;
-    body.push(`last ate ${when2}${day.lastMeal.label ? ` (${day.lastMeal.label})` : ""}`);
+  if (day2.lastMeal) {
+    const when2 = day2.lastMeal.date === localDate(now.toISOString()) ? day2.lastMeal.time : `${day2.lastMeal.date} ${day2.lastMeal.time}`;
+    body.push(`last ate ${when2}${day2.lastMeal.label ? ` (${day2.lastMeal.label})` : ""}`);
   }
-  if (day.meds && day.meds.length) {
-    const done = day.meds.filter((m) => m.doneToday).map((m) => m.name);
-    const left = day.meds.filter((m) => !m.doneToday).map((m) => m.name);
+  if (day2.meds && day2.meds.length) {
+    const done = day2.meds.filter((m) => m.doneToday).map((m) => m.name);
+    const left = day2.meds.filter((m) => !m.doneToday).map((m) => m.name);
     if (left.length) body.push(`meds still due: ${left.join(", ")}`);
     if (done.length) body.push(`meds done: ${done.join(", ")}`);
   }
   if (body.length) out.push({ key: "body", label: "Body", text: body.join(" \xB7 ") });
-  if (day.reconsiderYesterday && day.reconsiderYesterday.trim()) {
-    out.push({ key: "reconsider", label: "From yesterday", text: oneLine(day.reconsiderYesterday) });
+  if (day2.reconsiderYesterday && day2.reconsiderYesterday.trim()) {
+    out.push({ key: "reconsider", label: "From yesterday", text: oneLine(day2.reconsiderYesterday) });
   }
   if (s.pinned.trim()) out.push({ key: "pinned", label: "If you just got here", text: s.pinned.trim() });
   return out;
@@ -1148,7 +1177,7 @@ function frontLine(s, f) {
 }
 var RUN_GAP_MS = 10 * 60 * 1e3;
 function importRuns(s, now) {
-  const live = s.fronts.filter((f) => !f.deleted);
+  const live = s.fronts.filter((f) => !f.deleted && !f.hist);
   const runs = [];
   let cur = null;
   for (const f of live) {
@@ -1755,9 +1784,12 @@ async function mirrorToDailyNotes(app, s, device, now, opts = {}, comms) {
 }
 
 // src/view.ts
-var import_obsidian35 = require("obsidian");
+var import_obsidian36 = require("obsidian");
 
 // src/pk/ui.ts
+var import_obsidian30 = require("obsidian");
+
+// src/pk/historyui.ts
 var import_obsidian29 = require("obsidian");
 
 // src/pk/client.ts
@@ -2100,6 +2132,299 @@ function waitingDeletes(s) {
   return s.fronts.filter((f) => f.deleted && !!f.pk && f.pkDelete === "pending");
 }
 
+// src/pk/history.ts
+var MAX_PAGES = 300;
+function hashEvent(e) {
+  const canon = (v) => Array.isArray(v) ? `[${v.map(canon).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}` : JSON.stringify(v);
+  let h1 = 2166136261, h2 = 16777619 ^ 2654435769;
+  const s = canon(e);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ c, 16777619 + 2) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+function historyEnd(s) {
+  const firsts = s.fronts.filter((f) => !f.hist).map((f) => f.when).filter(Boolean);
+  if (s.pkConfig.receiveFrom) firsts.push(s.pkConfig.receiveFrom);
+  return firsts.length ? firsts.reduce((a, b) => a < b ? a : b) : "";
+}
+async function fetchHistory(c, start, end) {
+  const out = [];
+  let before = end || void 0;
+  for (let n = 0; n < MAX_PAGES; n++) {
+    const page = await c.getSwitches(before, 100);
+    out.push(...page);
+    const oldest = page[page.length - 1];
+    if (page.length < 100 || !oldest || oldest.timestamp < start) return out;
+    before = oldest.timestamp;
+  }
+  throw new Error(`more than ${MAX_PAGES * 100} switches: pick a later start date`);
+}
+function planHistory(s, switches, index, o) {
+  var _a, _b;
+  const batch = (_a = o.batch) != null ? _a : newId();
+  const linked = new Set(s.pkLinks.values());
+  const unlinked = /* @__PURE__ */ new Map();
+  const events = [];
+  let already = 0;
+  let overlapping = 0;
+  const seen = /* @__PURE__ */ new Set();
+  for (const sw of [...switches].sort((a, b) => a.timestamp.localeCompare(b.timestamp))) {
+    const id = pkId(sw.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const when2 = new Date(Date.parse(sw.timestamp)).toISOString();
+    if (when2 < o.start) continue;
+    if (o.end && when2 >= o.end) {
+      overlapping++;
+      continue;
+    }
+    if (s.pkKnown.has(id)) {
+      already++;
+      continue;
+    }
+    const pkWho = switchMembers(sw, index);
+    for (const u of pkWho) if (!linked.has(u)) unlinked.set(u, ((_b = unlinked.get(u)) != null ? _b : 0) + 1);
+    events.push({ v: 1, id, t: "front", at: when2, dev: o.device, who: whoFromPk(pkWho, s.pkLinks), when: when2, src: "pk", pk: sw.id.toLowerCase(), pkWho, seenAt: o.now.toISOString(), hist: batch });
+  }
+  return {
+    batch,
+    start: o.start,
+    end: o.end,
+    events,
+    manifest: events.map((e) => ({ id: e.id, hash: hashEvent(e) })),
+    already,
+    overlapping,
+    unlinked: [...unlinked].map(([id, switches2]) => ({ id, switches: switches2 })),
+    resumed: s.fronts.filter((f) => f.hist === batch).length,
+    first: events.length ? String(events[0].when) : "",
+    last: events.length ? String(events[events.length - 1].when) : ""
+  };
+}
+var day = (iso) => iso ? localDate(iso) : "";
+function reportText(s, p, names = /* @__PURE__ */ new Map()) {
+  var _a;
+  const lines = [];
+  if (p.resumed) lines.push(`An earlier import stopped partway: ${p.resumed} of its entries are already in Commons. This finishes it.`);
+  if (p.events.length === 0 && !p.resumed) lines.push("Nothing new to import in that range.");
+  else lines.push(`${p.events.length} PluralKit switch${p.events.length === 1 ? "" : "es"} from ${day(p.first)} to ${day(p.last)} will be added to History as past entries, marked "from Discord".`);
+  if (p.already) lines.push(`${p.already} already in Commons (from an earlier import, or removed) will be skipped.`);
+  if (p.overlapping) lines.push(`${p.overlapping} on or after your first Commons entry (${day(p.end)} ${localTime(p.end)}) are left out, so nothing already here changes.`);
+  for (const u of p.unlinked) lines.push(`${(_a = names.get(u.id)) != null ? _a : "A PluralKit member"} isn't linked: ${u.switches} switch${u.switches === 1 ? "" : "es"} will show them as Unknown until you link them.`);
+  lines.push("Nothing will be removed or changed, here or in PluralKit. Nothing is written to daily notes.");
+  lines.push("Every Commons log file is copied to a snapshot first. You can undo the import afterwards.");
+  return lines;
+}
+function verify(manifest, loaded) {
+  const byId = new Map(loaded.map((e) => [e.id, e]));
+  return manifest.filter((m) => {
+    const e = byId.get(m.id);
+    return !e || hashEvent(e) !== m.hash;
+  }).map((m) => m.id);
+}
+function imports(events) {
+  var _a, _b, _c, _d;
+  const out = /* @__PURE__ */ new Map();
+  for (const e of events) {
+    if (e.t === "pkimport" && typeof e.batch === "string") out.set(e.batch, { batch: e.batch, at: e.at, count: Number(e.count) || 0, start: String((_a = e.start) != null ? _a : ""), end: String((_b = e.end) != null ? _b : ""), undone: (_d = (_c = out.get(e.batch)) == null ? void 0 : _c.undone) != null ? _d : false });
+    if (e.t === "pkimportundo" && typeof e.batch === "string") {
+      const r = out.get(e.batch);
+      if (r) r.undone = true;
+    }
+  }
+  return [...out.values()].sort((a, b) => b.at.localeCompare(a.at));
+}
+function undoEvents(s, batch, device, now) {
+  const at = now.toISOString();
+  const dels = s.fronts.filter((f) => f.hist === batch && !f.deleted).map((f) => ({ v: 1, id: newId(), t: "delete", at, dev: device, target: f.id, undoOf: batch }));
+  return [...dels, { v: 1, id: newId(), t: "pkimportundo", at, dev: device, batch, count: dels.length }];
+}
+function snapshotName(now) {
+  return `pk-history-${now.toISOString().replace(/[:.]/g, "-")}`;
+}
+function manifestFile(p) {
+  return [
+    `%% Commons: inventory for PluralKit history import ${p.batch}. One entry per line. %%`,
+    "",
+    "```commons-manifest",
+    ...p.manifest.map((m) => JSON.stringify(m)),
+    "```",
+    ""
+  ].join("\n");
+}
+
+// src/pk/historyrun.ts
+var CHUNK = 400;
+async function runHistoryImport(store, plan, now, readFiles) {
+  const snap = snapshotName(now);
+  const res = { ok: false, written: 0, snapshot: `${store.folder()}/snapshots/${snap}`, message: "" };
+  if (plan.events.length === 0 && plan.resumed === 0) {
+    res.ok = true;
+    res.message = "Nothing new to import.";
+    return res;
+  }
+  try {
+    await store.snapshotLogs(snap, { "pk-import-manifest.md": manifestFile(plan) });
+  } catch (e) {
+    res.message = `Stopped before importing anything: the snapshot couldn't be made (${e.message}).`;
+    return res;
+  }
+  for (let i = 0; i < plan.events.length; i += CHUNK) {
+    const chunk = plan.events.slice(i, i + CHUNK);
+    await store.record(chunk);
+    if (store.outbox().length > 0) {
+      res.written = i;
+      res.message = "Stopped: the vault couldn't be written just now. What was written is kept, and anything waiting stays on this device and is retried. Run the import again to finish; it only adds what's missing.";
+      return res;
+    }
+    res.written = i + chunk.length;
+  }
+  const bad = verify(plan.manifest, await readFiles());
+  if (bad.length) {
+    res.message = `Stopped: ${bad.length} imported entr${bad.length === 1 ? "y doesn't" : "ies don't"} read back as written. Nothing was removed; the snapshot is at ${res.snapshot}. Run the import again to retry, or undo it.`;
+    return res;
+  }
+  await store.record([
+    store.event("pkimport", { batch: plan.batch, count: plan.events.length + plan.resumed, start: plan.start, end: plan.end, first: plan.first, last: plan.last, manifestHash: hashEvent({ v: 1, id: plan.batch, t: "m", at: "", dev: "", m: plan.manifest }), snapshot: res.snapshot }, now)
+  ]);
+  res.ok = true;
+  const n = plan.events.length + plan.resumed;
+  res.message = `Imported ${n} past switch${n === 1 ? "" : "es"}, checked against the inventory. Snapshot: ${res.snapshot}.`;
+  return res;
+}
+async function readLogFiles(store, read, paths) {
+  const out = [];
+  for (const p of paths) if (store.isLogPath(p)) out.push(...parseLog(await read(p)).events);
+  return out;
+}
+
+// src/pk/historyui.ts
+function unfinishedBatch(plugin) {
+  var _a;
+  const done = new Set(imports(plugin.loadInfo.events).map((r) => r.batch));
+  return (_a = plugin.state.fronts.find((f) => f.hist && !done.has(f.hist))) == null ? void 0 : _a.hist;
+}
+var PkHistoryModal = class extends import_obsidian29.Modal {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.start = "";
+    this.plan = null;
+    this.lines = [];
+    this.busy = false;
+    const end = historyEnd(plugin.state) || (/* @__PURE__ */ new Date()).toISOString();
+    const d = new Date(end);
+    d.setFullYear(d.getFullYear() - 1);
+    this.start = localDate(d.toISOString());
+  }
+  onOpen() {
+    scopeEl(this.contentEl);
+    this.titleEl.setText("Import past PluralKit history");
+    this.render();
+  }
+  render() {
+    const c = this.contentEl;
+    c.empty();
+    const p = this.plugin;
+    if (!p.pk.connected()) {
+      c.createEl("p", { text: "Connect PluralKit on this device first (Settings \u2192 Commons \u2192 PluralKit)." });
+      return;
+    }
+    const end = historyEnd(p.state);
+    c.createEl("p", {
+      cls: "cmn-muted",
+      text: `Brings in PluralKit switches from before your first Commons entry${end ? ` (${localDate(end)})` : ""}, so nothing already here changes. Nothing is changed in PluralKit and nothing goes into daily notes. You'll see exactly what would happen before anything is written.`
+    });
+    const past = imports(p.loadInfo.events);
+    for (const r of past) {
+      const set = new import_obsidian29.Setting(c).setName(`Imported ${localDate(r.at)}: ${r.count} switch${r.count === 1 ? "" : "es"}`).setDesc(r.undone ? "Undone." : `From ${r.start.slice(0, 10)}.`);
+      if (!r.undone)
+        set.addButton(
+          (b) => b.setButtonText("Undo").setWarning().onClick(async () => {
+            if (!await confirmModal(p, "Undo this import?", `Removes the ${r.count} entries this import added (they can still be restored one by one from Recently removed). Nothing else changes.`, "Undo import")) return;
+            const evs = undoEvents(p.state, r.batch, p.store.device(), /* @__PURE__ */ new Date());
+            await p.store.record(evs);
+            await p.reload();
+            new import_obsidian29.Notice(`Commons: undid the import (${evs.length - 1} entries removed).`);
+            this.render();
+          })
+        );
+    }
+    new import_obsidian29.Setting(c).setName("Start from").setDesc("The earliest day to bring in.").addText((t) => {
+      t.inputEl.type = "date";
+      t.setValue(this.start).onChange((v) => {
+        this.start = v;
+        this.plan = null;
+        this.lines = [];
+      });
+    });
+    if (!this.plan) {
+      new import_obsidian29.Setting(c).addButton(
+        (b) => b.setButtonText("Check what would be imported").setCta().onClick(() => void this.dryRun())
+      );
+      if (this.lines.length) for (const l of this.lines) c.createEl("p", { text: l });
+      return;
+    }
+    const box = c.createDiv({ cls: "cmn-card" });
+    box.createEl("h4", { text: "Dry run" });
+    for (const l of this.lines) box.createEl("p", { text: l });
+    if (!this.plan.events.length && !this.plan.resumed) return;
+    new import_obsidian29.Setting(c).addButton((b) => b.setButtonText("Cancel").onClick(() => this.close())).addButton(
+      (b) => b.setButtonText(this.plan.events.length ? `Import ${this.plan.events.length}` : "Finish the import").setCta().onClick(() => void this.run())
+    );
+  }
+  async dryRun() {
+    if (this.busy) return;
+    this.busy = true;
+    this.lines = ["Reading PluralKit\u2026"];
+    this.render();
+    try {
+      const p = this.plugin;
+      const c = p.pk.client();
+      const members = await c.getMembers();
+      const index = memberIndex(members);
+      const startIso = (/* @__PURE__ */ new Date(`${this.start}T00:00:00`)).toISOString();
+      const end = historyEnd(p.state);
+      const switches = await fetchHistory(c, startIso, end);
+      this.plan = planHistory(p.state, switches, index, { start: startIso, end, device: p.store.device(), now: /* @__PURE__ */ new Date(), batch: unfinishedBatch(p) });
+      const names = new Map(members.map((m) => [m.uuid.toLowerCase(), pkName(m) || "A PluralKit member"]));
+      this.lines = reportText(p.state, this.plan, names);
+    } catch (e) {
+      this.plan = null;
+      this.lines = [`Couldn't read PluralKit, so nothing was planned or written. ${e instanceof PkError || e instanceof Error ? e.message : ""}`];
+    }
+    this.busy = false;
+    this.render();
+  }
+  async run() {
+    if (this.busy || !this.plan) return;
+    this.busy = true;
+    const p = this.plugin;
+    const c = this.contentEl;
+    c.empty();
+    c.createEl("p", { text: "Snapshot, import, check\u2026" });
+    const store = p.store;
+    const res = await runHistoryImport(store, this.plan, /* @__PURE__ */ new Date(), async () => {
+      const files = p.app.vault.getMarkdownFiles().filter((f) => store.isLogPath(f.path));
+      return readLogFiles(store, async (path) => {
+        const f = files.find((x) => x.path === path);
+        return p.app.vault.read(f);
+      }, files.map((f) => f.path));
+    });
+    await p.reload();
+    this.busy = false;
+    c.empty();
+    c.createEl("p", { text: res.message });
+    new import_obsidian29.Setting(c).addButton((b) => b.setButtonText("Done").setCta().onClick(() => this.close()));
+    new import_obsidian29.Notice(`Commons: ${res.message}`, 1e4);
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
 // src/pk/ui.ts
 function pkSettings(containerEl, plugin, redraw) {
   var _a;
@@ -2113,7 +2438,7 @@ function pkSettings(containerEl, plugin, redraw) {
   if (!pk.connected() || paused) {
     if (paused) containerEl.createEl("p", { cls: "setting-item-description cmn-pk-error", text: "Sync is paused: PluralKit didn't accept the token. Nothing waiting is lost. Paste a new one (pk;token) to carry on." });
     let token = "";
-    new import_obsidian29.Setting(containerEl).setName("Token").setDesc("Send pk;token to PluralKit in Discord and paste what it gives you. It's kept on this device only and never written into the vault, so connect each device once.").addText((t) => {
+    new import_obsidian30.Setting(containerEl).setName("Token").setDesc("Send pk;token to PluralKit in Discord and paste what it gives you. It's kept on this device only and never written into the vault, so connect each device once.").addText((t) => {
       t.inputEl.type = "password";
       t.inputEl.autocomplete = "off";
       t.setPlaceholder("PluralKit token").onChange((v) => token = v);
@@ -2125,9 +2450,9 @@ function pkSettings(containerEl, plugin, redraw) {
           token = "";
           plugin.pkSync.resetStatus();
           void plugin.syncPk();
-          new import_obsidian29.Notice(`Commons: connected to PluralKit${r.system.name ? ` (${r.system.name})` : ""}.`);
+          new import_obsidian30.Notice(`Commons: connected to PluralKit${r.system.name ? ` (${r.system.name})` : ""}.`);
         } catch (e) {
-          new import_obsidian29.Notice(`Commons: couldn't connect. ${e instanceof PkError ? e.message : "Something went wrong."}`, 8e3);
+          new import_obsidian30.Notice(`Commons: couldn't connect. ${e instanceof PkError ? e.message : "Something went wrong."}`, 8e3);
         }
         redraw();
       })
@@ -2155,12 +2480,12 @@ function pkSettings(containerEl, plugin, redraw) {
     for (const l of notes.lines) box.createDiv({ cls: "cmn-pk-note", text: l });
   }
   const cfg = plugin.state.pkConfig;
-  new import_obsidian29.Setting(containerEl).setName("Receive switches from PluralKit").setDesc(`Switches logged in Discord (including by proxying, if PluralKit logs those) show up here, marked "from Discord". Starts from the current switch; older history isn't brought in. Applies to every device.`).addToggle((t) => t.setValue(cfg.receive).onChange(async (v) => {
+  new import_obsidian30.Setting(containerEl).setName("Receive switches from PluralKit").setDesc(`Switches logged in Discord (including by proxying, if PluralKit logs those) show up here, marked "from Discord". Starts from the current switch; older history isn't brought in. Applies to every device.`).addToggle((t) => t.setValue(cfg.receive).onChange(async (v) => {
     if (v === plugin.state.pkConfig.receive) return;
     await plugin.setPkConfig({ receive: v });
     redraw();
   }));
-  new import_obsidian29.Setting(containerEl).setName("Send switches to PluralKit").setDesc("Who's here, set in Commons from now on, is logged in PluralKit too, with its original time. Only linked members are sent; anyone not linked holds that entry until they are. Turning this off and on again doesn't send what was logged while it was off. Applies to every device.").addToggle((t) => t.setValue(cfg.send).onChange(async (v) => {
+  new import_obsidian30.Setting(containerEl).setName("Send switches to PluralKit").setDesc("Who's here, set in Commons from now on, is logged in PluralKit too, with its original time. Only linked members are sent; anyone not linked holds that entry until they are. Turning this off and on again doesn't send what was logged while it was off. Applies to every device.").addToggle((t) => t.setValue(cfg.send).onChange(async (v) => {
     if (v === plugin.state.pkConfig.send) return;
     const publicFront = !!st && (st.frontPrivacy === "public" || st.frontHistoryPrivacy === "public");
     if (v && publicFront && !await confirmModal(plugin, "Send switches to a public front?", "In PluralKit, who's fronting or your switch history is public: anyone with your system ID can look it up. Switches sent from Commons will be visible there too.", "Send anyway")) {
@@ -2175,7 +2500,7 @@ function pkSettings(containerEl, plugin, redraw) {
     containerEl.createEl("h4", { text: "Couldn't send" });
     containerEl.createEl("p", { cls: "setting-item-description", text: "PluralKit already has a different switch at exactly these times. Commons won't move the time to get around it." });
     for (const c of conflicts)
-      new import_obsidian29.Setting(containerEl).setName(`${localDate(c.when)} ${localTime(c.when)}`).addButton((b) => b.setButtonText("Keep in Commons only").onClick(async () => {
+      new import_obsidian30.Setting(containerEl).setName(`${localDate(c.when)} ${localTime(c.when)}`).addButton((b) => b.setButtonText("Keep in Commons only").onClick(async () => {
         await plugin.record("pkswitch", { target: c.front, pk: "", settled: "kept-local" });
         plugin.pkSync.setConflicts(plugin.pkSync.conflicts().filter((x) => x.front !== c.front));
         redraw();
@@ -2184,7 +2509,7 @@ function pkSettings(containerEl, plugin, redraw) {
         void plugin.syncPk(true).then(redraw);
       }));
   }
-  new import_obsidian29.Setting(containerEl).addButton((b) => b.setButtonText("Sync now").onClick(async () => {
+  new import_obsidian30.Setting(containerEl).addButton((b) => b.setButtonText("Sync now").onClick(async () => {
     b.setDisabled(true).setButtonText("Syncing\u2026");
     await plugin.syncPk(true);
     redraw();
@@ -2194,20 +2519,20 @@ function pkSettings(containerEl, plugin, redraw) {
       try {
         await pk.check();
       } catch (e) {
-        new import_obsidian29.Notice(`Commons: ${e instanceof PkError ? e.message : "couldn't check PluralKit."}`, 8e3);
+        new import_obsidian30.Notice(`Commons: ${e instanceof PkError ? e.message : "couldn't check PluralKit."}`, 8e3);
       }
       redraw();
     })
-  ).addButton((b) => b.setButtonText("Link members\u2026").setCta().onClick(() => new PkLinkModal(plugin, redraw).open())).addButton(
+  ).addButton((b) => b.setButtonText("Link members\u2026").setCta().onClick(() => new PkLinkModal(plugin, redraw).open())).addButton((b) => b.setButtonText("Past history\u2026").onClick(() => new PkHistoryModal(plugin).open())).addButton(
     (b) => b.setButtonText("Disconnect").setWarning().onClick(() => {
       pk.disconnect();
       plugin.pkSync.resetStatus();
-      new import_obsidian29.Notice("Commons: disconnected from PluralKit on this device. Links and history are kept.");
+      new import_obsidian30.Notice("Commons: disconnected from PluralKit on this device. Links and history are kept.");
       redraw();
     })
   );
 }
-var PkLinkModal = class extends import_obsidian29.Modal {
+var PkLinkModal = class extends import_obsidian30.Modal {
   constructor(plugin, after) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2231,7 +2556,7 @@ var PkLinkModal = class extends import_obsidian29.Modal {
     c.empty();
     if (!this.members) {
       c.createEl("p", { text: this.error });
-      new import_obsidian29.Setting(c).addButton((b) => b.setButtonText("Try again").onClick(() => void this.onOpen()));
+      new import_obsidian30.Setting(c).addButton((b) => b.setButtonText("Try again").onClick(() => void this.onOpen()));
       return;
     }
     const s = this.plugin.state;
@@ -2243,7 +2568,7 @@ var PkLinkModal = class extends import_obsidian29.Modal {
     if (!rows.length) c.createEl("p", { text: "PluralKit has no members in this system yet." });
     const candidates = linkCandidates(s);
     for (const r of rows) {
-      const set = new import_obsidian29.Setting(c).setName(pkName(r.pk) || "(no name)");
+      const set = new import_obsidian30.Setting(c).setName(pkName(r.pk) || "(no name)");
       const col = pkColour(r.pk.color);
       if (col) set.nameEl.prepend(createSpan({ cls: "cmn-dot", attr: { style: `--cmn-member:${col}` } }));
       if (r.linkedSpecial) {
@@ -2281,7 +2606,7 @@ var PkLinkModal = class extends import_obsidian29.Modal {
     if (gone.length) {
       c.createEl("h4", { text: "Not found in PluralKit" });
       c.createEl("p", { cls: "cmn-muted", text: "These are linked to a PluralKit member that isn't in your system now. They're kept as they are; unlink them if that's right." });
-      for (const m of gone) new import_obsidian29.Setting(c).setName(m.name || "Unnamed").setDesc("Not found in PluralKit").addButton((b) => b.setButtonText("Unlink").onClick(async () => this.link(m.id, "")));
+      for (const m of gone) new import_obsidian30.Setting(c).setName(m.name || "Unnamed").setDesc("Not found in PluralKit").addButton((b) => b.setButtonText("Unlink").onClick(async () => this.link(m.id, "")));
     }
     c.createEl("p", { cls: "cmn-muted", text: "Anyone you don't link is left for now. You can come back any time." });
   }
@@ -2294,7 +2619,7 @@ var PkLinkModal = class extends import_obsidian29.Modal {
     this.after();
   }
 };
-var PkCopyModal = class extends import_obsidian29.Modal {
+var PkCopyModal = class extends import_obsidian30.Modal {
   constructor(plugin, member, pk, after) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2315,9 +2640,9 @@ var PkCopyModal = class extends import_obsidian29.Modal {
     for (const r of this.rows) {
       const now = r.field === "avatar" ? r.current ? "a picture" : "none" : r.current || "(blank)";
       const next = r.field === "avatar" ? "PluralKit's picture" : r.incoming;
-      new import_obsidian29.Setting(c).setName(r.label).setDesc(`Now: ${now}  \u2192  PluralKit: ${next}`).addToggle((t) => t.setValue(r.tick).onChange((v) => r.tick = v));
+      new import_obsidian30.Setting(c).setName(r.label).setDesc(`Now: ${now}  \u2192  PluralKit: ${next}`).addToggle((t) => t.setValue(r.tick).onChange((v) => r.tick = v));
     }
-    new import_obsidian29.Setting(c).addButton(
+    new import_obsidian30.Setting(c).addButton(
       (b) => b.setButtonText("Copy ticked").setCta().onClick(async () => {
         b.setDisabled(true).setButtonText("Copying\u2026");
         await this.plugin.copyFromPk(this.member, this.pk, this.rows.filter((r) => r.tick).map((r) => r.field));
@@ -2333,12 +2658,12 @@ var PkCopyModal = class extends import_obsidian29.Modal {
 function confirmModal(plugin, title, text, yes) {
   return new Promise((resolve) => {
     let done = false;
-    const m = new class extends import_obsidian29.Modal {
+    const m = new class extends import_obsidian30.Modal {
       onOpen() {
         scopeEl(this.contentEl);
         this.titleEl.setText(title);
         this.contentEl.createEl("p", { text });
-        new import_obsidian29.Setting(this.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => this.close())).addButton((b) => b.setButtonText(yes).setWarning().onClick(() => {
+        new import_obsidian30.Setting(this.contentEl).addButton((b) => b.setButtonText("Cancel").onClick(() => this.close())).addButton((b) => b.setButtonText(yes).setWarning().onClick(() => {
           done = true;
           this.close();
         }));
@@ -2414,7 +2739,7 @@ function pkHistoryCard(root, plugin, rerender) {
 }
 
 // src/modals.ts
-var import_obsidian30 = require("obsidian");
+var import_obsidian31 = require("obsidian");
 
 // src/colour.ts
 function onColor(hex) {
@@ -2459,7 +2784,7 @@ function toLocalInput(d) {
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
-var HereModal = class extends import_obsidian30.Modal {
+var HereModal = class extends import_obsidian31.Modal {
   constructor(plugin) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2473,12 +2798,12 @@ var HereModal = class extends import_obsidian30.Modal {
     this.contentEl.createEl("p", { cls: "cmn-muted", text: `Pick one or several. ${t.cofronting[0].toUpperCase() + t.cofronting.slice(1)} is fine, and so is not knowing.` });
     memberChips(this.contentEl, this.plugin, chosen, true);
     let when2 = "";
-    new import_obsidian30.Setting(this.contentEl).setName("Earlier than now?").setDesc("Leave empty for now.").addText((x) => {
+    new import_obsidian31.Setting(this.contentEl).setName("Earlier than now?").setDesc("Leave empty for now.").addText((x) => {
       x.inputEl.type = "datetime-local";
       x.inputEl.max = toLocalInput(/* @__PURE__ */ new Date());
       x.onChange((v) => when2 = v);
     });
-    new import_obsidian30.Setting(this.contentEl).addButton(
+    new import_obsidian31.Setting(this.contentEl).addButton(
       (b) => b.setButtonText("Save").setCta().onClick(async () => {
         const who = chosen.size ? [...chosen] : [SPECIAL.unknown];
         this.close();
@@ -2490,7 +2815,7 @@ var HereModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var HandoffModal = class extends import_obsidian30.Modal {
+var HandoffModal = class extends import_obsidian31.Modal {
   constructor(plugin, by) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2501,7 +2826,7 @@ var HandoffModal = class extends import_obsidian30.Modal {
     this.titleEl.setText("Handoff");
     this.contentEl.createEl("p", { cls: "cmn-muted", text: "Everything is optional. A few words is plenty." });
     const v = { did: "", unfinished: "", body: "", headsUp: "", held: false };
-    const area = (name, label, ph) => new import_obsidian30.Setting(this.contentEl).setName(label).addTextArea((x) => {
+    const area = (name, label, ph) => new import_obsidian31.Setting(this.contentEl).setName(label).addTextArea((x) => {
       x.setPlaceholder(ph).onChange((s) => v[name] = s);
       x.inputEl.rows = 2;
     });
@@ -2517,12 +2842,12 @@ var HandoffModal = class extends import_obsidian30.Modal {
       this.contentEl.createEl("div", { cls: "cmn-label", text: "For (optional)" });
       memberChips(this.contentEl, this.plugin, to, false);
     }
-    new import_obsidian30.Setting(this.contentEl).setName("Hold it").setDesc("Kept behind a tap: not shown in previews, and only a placeholder goes in the daily note. A courtesy, not encryption.").addToggle((x) => x.onChange((on) => v.held = on));
-    new import_obsidian30.Setting(this.contentEl).addButton((b) => b.setButtonText("Skip").onClick(() => this.close())).addButton(
+    new import_obsidian31.Setting(this.contentEl).setName("Hold it").setDesc("Kept behind a tap: not shown in previews, and only a placeholder goes in the daily note. A courtesy, not encryption.").addToggle((x) => x.onChange((on) => v.held = on));
+    new import_obsidian31.Setting(this.contentEl).addButton((b) => b.setButtonText("Skip").onClick(() => this.close())).addButton(
       (b) => b.setButtonText("Leave it").setCta().onClick(async () => {
         this.close();
         await this.plugin.record("handoff", { ...v, by: [...by], to: [...to], when: (/* @__PURE__ */ new Date()).toISOString() });
-        new import_obsidian30.Notice("Handoff left.");
+        new import_obsidian31.Notice("Handoff left.");
       })
     );
   }
@@ -2530,7 +2855,7 @@ var HandoffModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var GapCluesModal = class extends import_obsidian30.Modal {
+var GapCluesModal = class extends import_obsidian31.Modal {
   constructor(plugin, gapId) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2544,8 +2869,8 @@ var GapCluesModal = class extends import_obsidian30.Modal {
       text: `That's all it takes. If you notice any clues (dishes done, a new message, a receipt), add them here. Anyone can add "that was me" later.`
     });
     let clues = "";
-    new import_obsidian30.Setting(this.contentEl).setName("Clues").addTextArea((x) => x.onChange((s) => clues = s));
-    new import_obsidian30.Setting(this.contentEl).addButton((b) => b.setButtonText("Done").onClick(() => this.close())).addButton(
+    new import_obsidian31.Setting(this.contentEl).setName("Clues").addTextArea((x) => x.onChange((s) => clues = s));
+    new import_obsidian31.Setting(this.contentEl).addButton((b) => b.setButtonText("Done").onClick(() => this.close())).addButton(
       (b) => b.setButtonText("Save clues").setCta().onClick(async () => {
         this.close();
         if (clues.trim()) await this.plugin.record("edit", { target: this.gapId, fields: { clues } });
@@ -2556,7 +2881,7 @@ var GapCluesModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var MemberModal = class extends import_obsidian30.Modal {
+var MemberModal = class extends import_obsidian31.Modal {
   constructor(plugin, existing) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2569,15 +2894,15 @@ var MemberModal = class extends import_obsidian30.Modal {
     const t = this.plugin.state.terms;
     this.titleEl.setText(this.m.name ? this.m.name : `New ${t.headmate}`);
     this.contentEl.createEl("p", { cls: "cmn-muted", text: "Everything can be left blank and filled in later." });
-    new import_obsidian30.Setting(this.contentEl).setName("Name").addText((x) => x.setValue(this.m.name).onChange((v) => this.m.name = v));
-    new import_obsidian30.Setting(this.contentEl).setName("Pronouns").addText((x) => x.setValue(this.m.pronouns).onChange((v) => this.m.pronouns = v));
-    new import_obsidian30.Setting(this.contentEl).setName("Age").setDesc('Anything that fits: a number, a range, "ageless", "fluid"\u2026').addText((x) => {
+    new import_obsidian31.Setting(this.contentEl).setName("Name").addText((x) => x.setValue(this.m.name).onChange((v) => this.m.name = v));
+    new import_obsidian31.Setting(this.contentEl).setName("Pronouns").addText((x) => x.setValue(this.m.pronouns).onChange((v) => this.m.pronouns = v));
+    new import_obsidian31.Setting(this.contentEl).setName("Age").setDesc('Anything that fits: a number, a range, "ageless", "fluid"\u2026').addText((x) => {
       var _a;
       return x.setValue((_a = this.m.age) != null ? _a : "").onChange((v) => this.m.age = v);
     });
-    new import_obsidian30.Setting(this.contentEl).setName("Colour").addColorPicker((x) => x.setValue(this.m.color || "#888888").onChange((v) => this.m.color = v));
-    new import_obsidian30.Setting(this.contentEl).setName("What helps").addTextArea((x) => x.setValue(this.m.helps).onChange((v) => this.m.helps = v));
-    new import_obsidian30.Setting(this.contentEl).setName("Notes").setDesc("Anything else worth knowing about them.").addTextArea((x) => {
+    new import_obsidian31.Setting(this.contentEl).setName("Colour").addColorPicker((x) => x.setValue(this.m.color || "#888888").onChange((v) => this.m.color = v));
+    new import_obsidian31.Setting(this.contentEl).setName("What helps").addTextArea((x) => x.setValue(this.m.helps).onChange((v) => this.m.helps = v));
+    new import_obsidian31.Setting(this.contentEl).setName("Notes").setDesc("Anything else worth knowing about them.").addTextArea((x) => {
       var _a;
       x.setValue((_a = this.m.notes) != null ? _a : "").onChange((v) => this.m.notes = v);
       x.inputEl.rows = 5;
@@ -2585,7 +2910,7 @@ var MemberModal = class extends import_obsidian30.Modal {
     });
     this.fullProfile();
     const st = this.plugin.state;
-    new import_obsidian30.Setting(this.contentEl).setName("Status").setDesc(this.m.status === "new" ? `"New" shows as active a week after it's set.` : "").addDropdown((d) => {
+    new import_obsidian31.Setting(this.contentEl).setName("Status").setDesc(this.m.status === "new" ? `"New" shows as active a week after it's set.` : "").addDropdown((d) => {
       var _a, _b;
       for (const x of pickableStatuses(st, this.m.status)) d.addOption(x.id, x.label);
       if (this.m.status === "archived") d.addOption("archived", (_b = (_a = st.statuses.get("archived")) == null ? void 0 : _a.label) != null ? _b : "Archived");
@@ -2599,7 +2924,7 @@ var MemberModal = class extends import_obsidian30.Modal {
         }).open()
       )
     );
-    const row = new import_obsidian30.Setting(this.contentEl);
+    const row = new import_obsidian31.Setting(this.contentEl);
     if (this.plugin.state.members.has(this.m.id)) {
       const archived = this.m.status === "archived";
       row.addButton(
@@ -2653,7 +2978,7 @@ function fullProfileFields(el2, plugin, m) {
   const det = el2.createEl("details", { cls: "cmn-profile" });
   det.createEl("summary", { text: "Full profile" });
   const text = (name, key2, area = false) => {
-    const st = new import_obsidian30.Setting(det).setName(name);
+    const st = new import_obsidian31.Setting(det).setName(name);
     if (area) st.addTextArea((x) => {
       var _a2;
       return x.setValue((_a2 = m[key2]) != null ? _a2 : "").onChange((v) => m[key2] = v);
@@ -2668,7 +2993,7 @@ function fullProfileFields(el2, plugin, m) {
   text("What to avoid", "avoid", true);
   text("How to approach", "approach", true);
   let pending = null;
-  const av = new import_obsidian30.Setting(det).setName("Avatar").setDesc(m.avatar ? "" : "An image from your phone or computer.");
+  const av = new import_obsidian31.Setting(det).setName("Avatar").setDesc(m.avatar ? "" : "An image from your phone or computer.");
   const preview = av.controlEl.createEl("img", { cls: "cmn-avatar cmn-avatar-preview", attr: { alt: "" } });
   const show = () => {
     const ok = !!m.avatar && !!plugin.app.vault.getAbstractFileByPath(m.avatar);
@@ -2689,7 +3014,7 @@ function fullProfileFields(el2, plugin, m) {
         show();
       }).catch((e) => {
         av.setDesc("");
-        new import_obsidian30.Notice(`Couldn't save the image: ${e.message}`);
+        new import_obsidian31.Notice(`Couldn't save the image: ${e.message}`);
       }).finally(() => {
         b.setDisabled(false);
         pending = null;
@@ -2710,7 +3035,7 @@ function fullProfileFields(el2, plugin, m) {
   const paint = () => {
     list.empty();
     m.fields.forEach((f, i) => {
-      new import_obsidian30.Setting(list).addText((x) => x.setPlaceholder("Label").setValue(f.label).onChange((v) => f.label = v)).addText((x) => x.setPlaceholder("Value").setValue(f.value).onChange((v) => f.value = v)).addExtraButton(
+      new import_obsidian31.Setting(list).addText((x) => x.setPlaceholder("Label").setValue(f.label).onChange((v) => f.label = v)).addText((x) => x.setPlaceholder("Value").setValue(f.value).onChange((v) => f.value = v)).addExtraButton(
         (b) => b.setIcon("x").setTooltip("Remove this field").onClick(() => {
           m.fields.splice(i, 1);
           paint();
@@ -2719,7 +3044,7 @@ function fullProfileFields(el2, plugin, m) {
     });
   };
   paint();
-  new import_obsidian30.Setting(det).addButton(
+  new import_obsidian31.Setting(det).addButton(
     (b) => b.setButtonText("+ Field").onClick(() => {
       m.fields.push({ label: "", value: "" });
       paint();
@@ -2754,7 +3079,7 @@ function fullProfileFields(el2, plugin, m) {
     while (pending) await pending;
   };
 }
-var StatusesModal = class extends import_obsidian30.Modal {
+var StatusesModal = class extends import_obsidian31.Modal {
   constructor(plugin, onSaved = () => {
   }) {
     super(plugin.app);
@@ -2774,7 +3099,7 @@ var StatusesModal = class extends import_obsidian30.Modal {
       for (const r of this.rows) {
         if (r.remove) continue;
         const n = inUse(r.id);
-        const set = new import_obsidian30.Setting(list).setDesc(`${r.builtIn ? "Built in" : "Your own"}${n ? ` \xB7 ${n} ${n === 1 ? "has" : "have"} it` : ""}`).addText((x) => x.setPlaceholder("Name").setValue(r.label).onChange((v) => r.label = v));
+        const set = new import_obsidian31.Setting(list).setDesc(`${r.builtIn ? "Built in" : "Your own"}${n ? ` \xB7 ${n} ${n === 1 ? "has" : "have"} it` : ""}`).addText((x) => x.setPlaceholder("Name").setValue(r.label).onChange((v) => r.label = v));
         if (!r.builtIn)
           set.addExtraButton(
             (b) => b.setIcon("x").setTooltip("Remove this status").onClick(() => {
@@ -2785,7 +3110,7 @@ var StatusesModal = class extends import_obsidian30.Modal {
       }
     };
     paint();
-    new import_obsidian30.Setting(this.contentEl).addButton(
+    new import_obsidian31.Setting(this.contentEl).addButton(
       (b) => b.setButtonText("+ New status").onClick(() => {
         this.rows.push({ id: `st-${newId()}`, label: "", builtIn: false, was: "", remove: false });
         paint();
@@ -2807,7 +3132,7 @@ var StatusesModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var TextModal = class extends import_obsidian30.Modal {
+var TextModal = class extends import_obsidian31.Modal {
   constructor(plugin, title, desc, value, onSave) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2821,12 +3146,12 @@ var TextModal = class extends import_obsidian30.Modal {
     this.titleEl.setText(this.title);
     if (this.desc) this.contentEl.createEl("p", { cls: "cmn-muted", text: this.desc });
     let v = this.value;
-    new import_obsidian30.Setting(this.contentEl).addTextArea((x) => {
+    new import_obsidian31.Setting(this.contentEl).addTextArea((x) => {
       x.setValue(v).onChange((s) => v = s);
       x.inputEl.rows = 6;
       x.inputEl.style.width = "100%";
     });
-    new import_obsidian30.Setting(this.contentEl).addButton(
+    new import_obsidian31.Setting(this.contentEl).addButton(
       (b) => b.setButtonText("Save").setCta().onClick(async () => {
         this.close();
         await this.onSave(v);
@@ -2837,7 +3162,7 @@ var TextModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var PickModal = class extends import_obsidian30.Modal {
+var PickModal = class extends import_obsidian31.Modal {
   constructor(plugin, title, onPick, extra = []) {
     super(plugin.app);
     this.plugin = plugin;
@@ -2862,7 +3187,7 @@ var PickModal = class extends import_obsidian30.Modal {
     this.contentEl.empty();
   }
 };
-var ActionsModal = class extends import_obsidian30.Modal {
+var ActionsModal = class extends import_obsidian31.Modal {
   constructor(plugin, title, desc, actions) {
     super(plugin.app);
     this.title = title;
@@ -2888,7 +3213,7 @@ var ActionsModal = class extends import_obsidian30.Modal {
 };
 
 // src/commsview.ts
-var import_obsidian31 = require("obsidian");
+var import_obsidian32 = require("obsidian");
 
 // src/maps.ts
 var WORLD = 1e3;
@@ -3143,7 +3468,7 @@ function submit(btn, fn) {
       await fn();
     } catch (e) {
       console.error("commons: submit failed", e);
-      new import_obsidian31.Notice("Not sent \u2014 your words are still here. Try again.");
+      new import_obsidian32.Notice("Not sent \u2014 your words are still here. Try again.");
     } finally {
       btn.disabled = false;
     }
@@ -3233,7 +3558,7 @@ function renderChat(root, plugin, ui) {
   plugin.pinAuthor(ta, dkey);
   const file = comp.createEl("input", { attr: { type: "file", accept: "image/*", multiple: "" } });
   let held = plugin.drafts.get(`${dkey}:held`) === "1";
-  new import_obsidian31.Setting(comp).setName("Hold it").setDesc("Behind a tap for everyone; never in previews or search. Not encryption.").addToggle((t) => t.setValue(held).onChange((v) => {
+  new import_obsidian32.Setting(comp).setName("Hold it").setDesc("Behind a tap for everyone; never in previews or search. Not encryption.").addToggle((t) => t.setValue(held).onChange((v) => {
     held = v;
     plugin.drafts.set(`${dkey}:held`, v ? "1" : "");
   }));
@@ -3247,7 +3572,7 @@ function renderChat(root, plugin, ui) {
       try {
         images.push(await plugin.saveImage(f));
       } catch (e) {
-        new import_obsidian31.Notice(`Couldn't save ${f.name}: ${e.message}`);
+        new import_obsidian32.Notice(`Couldn't save ${f.name}: ${e.message}`);
       }
     }
     await plugin.record("msg", { channel: ch.id, by: plugin.authorFor(dkey), text, replyTo: ui.replyTo, images, held });
@@ -3308,9 +3633,9 @@ function actionsFor(acts, plugin, x, kind) {
   acts.createEl("button", { text: x.held ? "Unhold" : "Hold" }).onclick = () => void plugin.record(x.held ? "unhold" : "hold", { target: x.id, by: me });
   acts.createEl("button", { text: "To daily note" }).onclick = async () => {
     await plugin.record("todaily", { target: x.id });
-    new import_obsidian31.Notice(x.held ? "Added to today's note as a held placeholder." : "Added to today's note.");
+    new import_obsidian32.Notice(x.held ? "Added to today's note as a held placeholder." : "Added to today's note.");
   };
-  acts.createEl("button", { text: "Remove" }).onclick = () => void plugin.record("delete", { target: x.id }).then(() => new import_obsidian31.Notice(`${kind === "message" ? "Message" : "Letter"} removed. It can be restored from "Recently removed" on Today.`));
+  acts.createEl("button", { text: "Remove" }).onclick = () => void plugin.record("delete", { target: x.id }).then(() => new import_obsidian32.Notice(`${kind === "message" ? "Message" : "Letter"} removed. It can be restored from "Recently removed" on Today.`));
 }
 function renderLetters(root, plugin, ui) {
   const s = plugin.state;
@@ -3366,13 +3691,13 @@ function renderLetters(root, plugin, ui) {
   plugin.drafts.bind(ta, `letter:${who}`);
   plugin.pinAuthor(ta, `letter:${who}`);
   let held = false;
-  new import_obsidian31.Setting(comp).setName("Hold it").addToggle((t) => t.onChange((v) => held = v));
+  new import_obsidian32.Setting(comp).setName("Hold it").addToggle((t) => t.onChange((v) => held = v));
   submit(comp.createEl("button", { cls: "mod-cta", text: "Send letter" }), async () => {
     if (!ta.value.trim() || to.size === 0) return;
     await plugin.record("letter", { to: [...to], by: plugin.authorFor(`letter:${who}`), text: ta.value.trim(), held });
     plugin.drafts.clear(`letter:${who}`);
     plugin.drafts.clear(`letter:${who}:by`);
-    new import_obsidian31.Notice("Letter sent.");
+    new import_obsidian32.Notice("Letter sent.");
     ui.rerender();
   });
 }
@@ -3396,7 +3721,7 @@ function renderNotices(root, plugin, ui) {
   plugin.drafts.bind(ta, "notice");
   plugin.pinAuthor(ta, "notice");
   let until = (_a = plugin.drafts.get("notice:until")) != null ? _a : "";
-  new import_obsidian31.Setting(comp).setName("Expires (optional)").addText((t) => {
+  new import_obsidian32.Setting(comp).setName("Expires (optional)").addText((t) => {
     t.inputEl.type = "datetime-local";
     t.setValue(until);
     t.onChange((v) => {
@@ -3431,16 +3756,16 @@ function renderPolls(root, plugin, ui) {
   let multi = false;
   let anonymous = false;
   let deadline = "";
-  new import_obsidian31.Setting(comp).setName("Pick more than one").addToggle((t) => t.onChange((v) => multi = v));
-  new import_obsidian31.Setting(comp).setName("Anonymous").setDesc("Shows counts only, not who chose what.").addToggle((t) => t.onChange((v) => anonymous = v));
-  new import_obsidian31.Setting(comp).setName("Deadline (optional)").addText((t) => {
+  new import_obsidian32.Setting(comp).setName("Pick more than one").addToggle((t) => t.onChange((v) => multi = v));
+  new import_obsidian32.Setting(comp).setName("Anonymous").setDesc("Shows counts only, not who chose what.").addToggle((t) => t.onChange((v) => anonymous = v));
+  new import_obsidian32.Setting(comp).setName("Deadline (optional)").addText((t) => {
     t.inputEl.type = "datetime-local";
     t.onChange((v) => deadline = v);
   });
   submit(comp.createEl("button", { cls: "mod-cta", text: "Start poll" }), async () => {
     const options = opts.value.split("\n").map((l) => l.trim()).filter(Boolean).map((label) => ({ id: newId().slice(0, 8), label }));
     if (!q.value.trim() || options.length < 2) {
-      new import_obsidian31.Notice("A question and at least two options.");
+      new import_obsidian32.Notice("A question and at least two options.");
       return;
     }
     await plugin.record("poll", { question: q.value.trim(), options, multi, anonymous, deadline: deadline ? new Date(deadline).toISOString() : "", by: plugin.speaker() });
@@ -3549,7 +3874,7 @@ function renderSearch(root, plugin, ui) {
 }
 
 // src/journalview.ts
-var import_obsidian32 = require("obsidian");
+var import_obsidian33 = require("obsidian");
 var PAGE = 7;
 function todayStr() {
   const d = /* @__PURE__ */ new Date();
@@ -3569,12 +3894,12 @@ async function renderJournal(root, plugin, ui, jui) {
   const today = todayStr();
   const ed = root.createDiv({ cls: "cmn-card" });
   ed.createEl("h3", { text: "Today" });
-  const day = await readJournalDay(app, today);
+  const day2 = await readJournalDay(app, today);
   for (const f of fields) {
     const block = ed.createDiv({ cls: "cmn-jfield" });
     block.createDiv({ cls: "cmn-label", text: f.label });
     const ta2 = block.createEl("textarea", { cls: "cmn-input", attr: { rows: "3" } });
-    let baseline = ((_a = day[f.key]) != null ? _a : "").replace(/^\s+|\s+$/g, "");
+    let baseline = ((_a = day2[f.key]) != null ? _a : "").replace(/^\s+|\s+$/g, "");
     let hidden = hideMarks(baseline);
     const fromNote = hidden.text;
     const dkey = `journal:${today}:${f.key}`;
@@ -3635,7 +3960,7 @@ async function renderJournal(root, plugin, ui, jui) {
   let mood = (_c = plugin.drafts.get("jentry:mood")) != null ? _c : "";
   let energy = (_d = plugin.drafts.get("jentry:energy")) != null ? _d : "";
   let held = plugin.drafts.get("jentry:held") === "1";
-  new import_obsidian32.Setting(comp).setName("Section").addDropdown((d) => {
+  new import_obsidian33.Setting(comp).setName("Section").addDropdown((d) => {
     for (const f of fields) d.addOption(f.key, f.label);
     d.setValue(section).onChange((v) => {
       section = v;
@@ -3660,7 +3985,7 @@ ${t.body}` : t.body;
     if (!ta.value.trim()) return;
     const name = ta.value.trim().split("\n")[0].slice(0, 30);
     await plugin.record("jtemplate", { name, body: ta.value });
-    new import_obsidian32.Notice(`Template "${name}" saved.`);
+    new import_obsidian33.Notice(`Template "${name}" saved.`);
   };
   const chipRow = (label, options, set, initial = "") => {
     const row = comp.createDiv({ cls: "cmn-chips" });
@@ -3679,7 +4004,7 @@ ${t.body}` : t.body;
   chipRow("Energy:", ENERGY, (v) => (energy = v, plugin.drafts.set("jentry:energy", v)), energy);
   const topics = comp.createEl("input", { cls: "cmn-input", attr: { type: "text", placeholder: "Topics, comma-separated (optional)" } });
   plugin.drafts.bind(topics, "jentry:topics");
-  new import_obsidian32.Setting(comp).setName("Hold it").setDesc("Only a placeholder goes in the note; the words stay behind a tap in Commons. Not encryption.").addToggle((t) => t.setValue(held).onChange((v) => (held = v, plugin.drafts.set("jentry:held", v ? "1" : ""))));
+  new import_obsidian33.Setting(comp).setName("Hold it").setDesc("Only a placeholder goes in the note; the words stay behind a tap in Commons. Not encryption.").addToggle((t) => t.setValue(held).onChange((v) => (held = v, plugin.drafts.set("jentry:held", v ? "1" : ""))));
   submit(comp.createEl("button", { cls: "mod-cta", text: "Add entry" }), async () => {
     if (!ta.value.trim()) return;
     const text = ta.value;
@@ -3785,7 +4110,7 @@ function mergeLines(current, mine) {
 }
 
 // src/mapview.ts
-var import_obsidian33 = require("obsidian");
+var import_obsidian34 = require("obsidian");
 var NS = "http://www.w3.org/2000/svg";
 var PALETTE = ["#c77dba", "#d9a441", "#6fa8dc", "#7fb069", "#e07a5f", "#9a8fd1", "#5fa3a3", "#c9a46a"];
 function newMapUi() {
@@ -4060,11 +4385,11 @@ function renderRelationships(root, plugin, ui, maps, rerender) {
 function pickPhoto(plugin) {
   void pickImageFile().then(async (f) => {
     if (!f) return;
-    new import_obsidian33.Notice("Adding the photo\u2026");
+    new import_obsidian34.Notice("Adding the photo\u2026");
     try {
       await plugin.record("mapbg", { path: await plugin.saveImage(f) });
     } catch (e) {
-      new import_obsidian33.Notice(`Couldn't save the photo: ${e.message}`);
+      new import_obsidian34.Notice(`Couldn't save the photo: ${e.message}`);
     }
   });
 }
@@ -4199,7 +4524,7 @@ function renderWorld(root, plugin, ui, maps, rerender) {
       onStroke: (raw) => {
         const pts = simplifyStroke(raw.map(toStore));
         if (!pts.length) {
-          new import_obsidian33.Notice("That outline was too small \u2014 try a bigger loop.");
+          new import_obsidian34.Notice("That outline was too small \u2014 try a bigger loop.");
           return;
         }
         new TextModal(plugin, "Name this area", "Optional \u2014 you can name it later.", "", async (name) => {
@@ -4287,7 +4612,7 @@ function renderWorld(root, plugin, ui, maps, rerender) {
 }
 
 // src/historyview.ts
-var import_obsidian34 = require("obsidian");
+var import_obsidian35 = require("obsidian");
 function newHistUi() {
   const d = /* @__PURE__ */ new Date();
   return { days: 7, month: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`, focus: "" };
@@ -4296,7 +4621,7 @@ function dayStart(date) {
   const [y, m, d] = date.split("-").map(Number);
   return new Date(y, m - 1, d);
 }
-var WhenModal = class extends import_obsidian34.Modal {
+var WhenModal = class extends import_obsidian35.Modal {
   constructor(plugin, iso, onSave) {
     super(plugin.app);
     this.plugin = plugin;
@@ -4309,11 +4634,11 @@ var WhenModal = class extends import_obsidian34.Modal {
     const d = new Date(this.iso);
     const p = (n) => String(n).padStart(2, "0");
     let v = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-    new import_obsidian34.Setting(this.contentEl).addText((t) => {
+    new import_obsidian35.Setting(this.contentEl).addText((t) => {
       t.inputEl.type = "datetime-local";
       t.setValue(v).onChange((x) => v = x);
     });
-    new import_obsidian34.Setting(this.contentEl).addButton(
+    new import_obsidian35.Setting(this.contentEl).addButton(
       (b) => b.setButtonText("Save").setCta().onClick(async () => {
         this.close();
         if (v) await this.onSave(new Date(v).toISOString());
@@ -4347,7 +4672,7 @@ function renderHistory(root, plugin, hu, rerender) {
   pkSyncButton(top, plugin, rerender);
   pkHistoryCard(root, plugin, rerender);
   acts.createEl("button", { text: "Printable summary\u2026" }).onclick = () => {
-    if (!plugin.openTrackerReport()) new import_obsidian34.Notice("The printable summary is part of the dashboard's health report \u2014 install or update the MERIDIAN dashboard (1.56 or later).");
+    if (!plugin.openTrackerReport()) new import_obsidian35.Notice("The printable summary is part of the dashboard's health report \u2014 install or update the MERIDIAN dashboard (1.56 or later).");
   };
   const spans = frontSpans(s, start, rangeEnd, now);
   const stats = root.createDiv({ cls: "cmn-card" });
@@ -4471,7 +4796,7 @@ async function removeFront(plugin, id) {
 var VIEW_TYPE_COMMONS = "commons-view";
 var HERE_TOKEN = "@here";
 var RECENT_DAYS = 7;
-var CommonsView = class extends import_obsidian35.ItemView {
+var CommonsView = class extends import_obsidian36.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
@@ -4762,8 +5087,8 @@ var CommonsView = class extends import_obsidian35.ItemView {
 };
 
 // src/settings.ts
-var import_obsidian36 = require("obsidian");
-var CommonsSettingTab = class extends import_obsidian36.PluginSettingTab {
+var import_obsidian37 = require("obsidian");
+var CommonsSettingTab = class extends import_obsidian37.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -4783,16 +5108,16 @@ var CommonsSettingTab = class extends import_obsidian36.PluginSettingTab {
       cofronting: "More than one here"
     };
     for (const k of Object.keys(DEFAULT_TERMS)) {
-      new import_obsidian36.Setting(containerEl).setName(labels[k]).setDesc(`Default: ${DEFAULT_TERMS[k]}`).addText((t) => t.setValue(this.plugin.state.terms[k]).onChange((v) => terms[k] = v));
+      new import_obsidian37.Setting(containerEl).setName(labels[k]).setDesc(`Default: ${DEFAULT_TERMS[k]}`).addText((t) => t.setValue(this.plugin.state.terms[k]).onChange((v) => terms[k] = v));
     }
-    new import_obsidian36.Setting(containerEl).addButton(
+    new import_obsidian37.Setting(containerEl).addButton(
       (b) => b.setButtonText("Save words").setCta().onClick(async () => {
         if (Object.keys(terms).length) await this.plugin.setTerms(terms);
         this.display();
       })
     );
     containerEl.createEl("h3", { text: "Behaviour" });
-    new import_obsidian36.Setting(containerEl).setName("Offer a handoff after a switch").setDesc("A small, skippable prompt. Never nags.").addToggle(
+    new import_obsidian37.Setting(containerEl).setName("Offer a handoff after a switch").setDesc("A small, skippable prompt. Never nags.").addToggle(
       (t) => t.setValue(this.plugin.settings.offerHandoffOnSwitch).onChange(async (v) => {
         this.plugin.settings.offerHandoffOnSwitch = v;
         await this.plugin.saveSettings();
@@ -4800,7 +5125,7 @@ var CommonsSettingTab = class extends import_obsidian36.PluginSettingTab {
     );
     pkSettings(containerEl, this.plugin, () => this.display());
     containerEl.createEl("h3", { text: "Storage" });
-    new import_obsidian36.Setting(containerEl).setName("Folder").setDesc("Where the Commons log lives in the vault. Changing it does not move anything: entries already written stay where they are.").addText(
+    new import_obsidian37.Setting(containerEl).setName("Folder").setDesc("Where the Commons log lives in the vault. Changing it does not move anything: entries already written stay where they are.").addText(
       (t) => t.setValue(this.plugin.settings.folder).onChange(async (v) => {
         this.plugin.settings.folder = v.trim() || "Commons";
         await this.plugin.saveSettings();
@@ -4910,10 +5235,10 @@ function blankStatus() {
 }
 
 // src/pk/transport.ts
-var import_obsidian37 = require("obsidian");
+var import_obsidian38 = require("obsidian");
 var obsidianTransport = async (req) => {
   var _a;
-  const r = await (0, import_obsidian37.requestUrl)({ url: req.url, method: req.method, headers: req.headers, body: req.body, contentType: req.headers["Content-Type"], throw: false });
+  const r = await (0, import_obsidian38.requestUrl)({ url: req.url, method: req.method, headers: req.headers, body: req.body, contentType: req.headers["Content-Type"], throw: false });
   let text = "";
   try {
     text = (_a = r.text) != null ? _a : "";
@@ -4927,7 +5252,7 @@ async function fetchAvatar(url, userAgent) {
   var _a, _b, _c, _d, _e;
   if (!/^https:\/\//i.test(url)) return null;
   try {
-    const r = await (0, import_obsidian37.requestUrl)({ url, method: "GET", headers: { "User-Agent": userAgent }, throw: false });
+    const r = await (0, import_obsidian38.requestUrl)({ url, method: "GET", headers: { "User-Agent": userAgent }, throw: false });
     if (r.status < 200 || r.status >= 300) return null;
     const type = String((_d = (_c = (_a = r.headers) == null ? void 0 : _a["content-type"]) != null ? _c : (_b = r.headers) == null ? void 0 : _b["Content-Type"]) != null ? _d : "").split(";")[0].trim();
     if (!type.startsWith("image/")) return null;
@@ -4945,7 +5270,7 @@ async function fetchAvatar(url, userAgent) {
 var SYNC_KEY = "commons:pk:sync";
 var CONFLICTS_KEY = "commons:pk:conflicts";
 var ASKS_KEY = "commons:pk:asks";
-var MAX_PAGES = 30;
+var MAX_PAGES2 = 30;
 var PkSync = class {
   constructor(client, connected, host, local) {
     this.client = client;
@@ -5029,7 +5354,7 @@ var PkSync = class {
       const pages = [first];
       if (cfg.receive) {
         let page = first;
-        for (let n = 1; n < MAX_PAGES && page.length === 100 && !reachedKnown(this.host.state(), page); n++) {
+        for (let n = 1; n < MAX_PAGES2 && page.length === 100 && !reachedKnown(this.host.state(), page); n++) {
           page = await c.getSwitches(page[page.length - 1].timestamp, 100);
           all.push(...page);
           pages.push(page);
@@ -5156,7 +5481,7 @@ var PkSync = class {
 
 // src/main.ts
 var DEFAULTS = { folder: "Commons", offerHandoffOnSwitch: true };
-var CommonsPlugin = class extends import_obsidian38.Plugin {
+var CommonsPlugin = class extends import_obsidian39.Plugin {
   constructor() {
     super(...arguments);
     this.settings = { ...DEFAULTS };
@@ -5230,7 +5555,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
       name: "Write Commons lines into past daily notes (creates missing notes)",
       callback: async () => {
         const r = await mirrorToDailyNotes(this.app, this.state, this.store.device(), /* @__PURE__ */ new Date(), { allowCreatePast: true });
-        new import_obsidian38.Notice(`Commons: wrote ${r.written} line${r.written === 1 ? "" : "s"}.`);
+        new import_obsidian39.Notice(`Commons: wrote ${r.written} line${r.written === 1 ? "" : "s"}.`);
       }
     });
     this.registerObsidianProtocolHandler("commons", (p) => {
@@ -5243,10 +5568,11 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     });
     this.addSettingTab(new CommonsSettingTab(this.app, this));
     this.addCommand({ id: "pk-sync", name: "Sync with PluralKit now", callback: () => void this.syncPk(true) });
+    this.addCommand({ id: "pk-history", name: "Import past PluralKit history\u2026 (or undo an import)", callback: () => new PkHistoryModal(this).open() });
     this.registerDomEvent(document, "visibilitychange", () => document.visibilityState === "visible" && void this.syncPk());
     this.registerInterval(window.setInterval(() => document.visibilityState === "visible" && void this.syncPk(), 6e4));
     this.app.workspace.onLayoutReady(() => window.setTimeout(() => void this.syncPk(), 3e3));
-    const reload = (0, import_obsidian38.debounce)(() => void this.reload(), 400, true);
+    const reload = (0, import_obsidian39.debounce)(() => void this.reload(), 400, true);
     this.registerEvent(this.app.vault.on("modify", (f) => this.store.isLogPath(f.path) && reload()));
     this.registerEvent(this.app.vault.on("create", (f) => this.store.isLogPath(f.path) && reload()));
     this.app.workspace.onLayoutReady(() => void this.reload(true));
@@ -5290,7 +5616,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     await this.store.record([e]);
     await this.reload();
     const waiting = this.store.outbox().length;
-    if (waiting) new import_obsidian38.Notice(`Commons: saved on this device; ${waiting} entr${waiting === 1 ? "y is" : "ies are"} waiting to reach the vault and will retry.`);
+    if (waiting) new import_obsidian39.Notice(`Commons: saved on this device; ${waiting} entr${waiting === 1 ? "y is" : "ies are"} waiting to reach the vault and will retry.`);
     return e.id;
   }
   // ── actions ──────────────────────────────────────────────────────────────
@@ -5306,13 +5632,13 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
       frag.createSpan({ text: "Want to leave a handoff for whoever's next? " });
       const b = frag.createEl("button", { text: "Write one" });
       b.onclick = () => this.openHandoff(prev);
-      new import_obsidian38.Notice(frag, 8e3);
+      new import_obsidian39.Notice(frag, 8e3);
     }
   }
   async logGap() {
     const w = gapWindow(this.state, /* @__PURE__ */ new Date());
     if (!w) {
-      new import_obsidian38.Notice("Commons: nothing recorded yet, so there's no gap to log.");
+      new import_obsidian39.Notice("Commons: nothing recorded yet, so there's no gap to log.");
       return;
     }
     const id = await this.record("gap", { from: w.from, to: w.to, clues: "" });
@@ -5341,20 +5667,20 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
   async syncPk(loud = false) {
     var _a, _b;
     if (!((_a = this.pk) == null ? void 0 : _a.connected())) {
-      if (loud) new import_obsidian38.Notice("Commons: PluralKit isn't connected on this device (Settings \u2192 Commons).");
+      if (loud) new import_obsidian39.Notice("Commons: PluralKit isn't connected on this device (Settings \u2192 Commons).");
       return;
     }
     const c = this.state.pkConfig;
     if (!c.receive && !c.send) {
-      if (loud) new import_obsidian38.Notice("Commons: turn on Receive or Send in Settings \u2192 Commons \u2192 PluralKit first.");
+      if (loud) new import_obsidian39.Notice("Commons: turn on Receive or Send in Settings \u2192 Commons \u2192 PluralKit first.");
       return;
     }
     if ((_b = this.pkSync.status()) == null ? void 0 : _b.paused) {
-      if (loud) new import_obsidian38.Notice("Commons: PluralKit sync is paused until a new token is connected (Settings \u2192 Commons).");
+      if (loud) new import_obsidian39.Notice("Commons: PluralKit sync is paused until a new token is connected (Settings \u2192 Commons).");
       return;
     }
     const r = await this.pkSync.run();
-    if (loud) new import_obsidian38.Notice(r.error ? `Commons: ${r.error}` : `Commons: synced with PluralKit${r.imported || r.sent ? ` (${r.imported} in, ${r.sent} out)` : ""}.`);
+    if (loud) new import_obsidian39.Notice(r.error ? `Commons: ${r.error}` : `Commons: synced with PluralKit${r.imported || r.sent ? ` (${r.imported} in, ${r.sent} out)` : ""}.`);
   }
   /** Turn Receive / Send on or off for every device (synced through the log). */
   async setPkConfig(c) {
@@ -5373,7 +5699,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     if (pic) m.avatar = pic;
     await this.store.record([this.store.event("member", { member: m }), this.store.event("pklink", { member: m.id, pk: pk.uuid.toLowerCase() })]);
     await this.reload();
-    new import_obsidian38.Notice(`Commons: added ${m.name || "a member"} from PluralKit.${pk.avatar_url && !pic ? " Their picture couldn't be copied." : ""}`);
+    new import_obsidian39.Notice(`Commons: added ${m.name || "a member"} from PluralKit.${pk.avatar_url && !pic ? " Their picture couldn't be copied." : ""}`);
   }
   /** Copy the chosen fields from PluralKit onto a member (a normal profile save). */
   async copyFromPk(m, pk, fields) {
@@ -5390,7 +5716,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
       else picFailed = true;
     }
     await this.saveMember(next);
-    if (picFailed) new import_obsidian38.Notice("Commons: the picture couldn't be copied from PluralKit; everything else was.");
+    if (picFailed) new import_obsidian39.Notice("Commons: the picture couldn't be copied from PluralKit; everything else was.");
   }
   /** Save a PluralKit avatar into the vault through the normal image route. */
   async pkPicture(url) {
@@ -5482,7 +5808,7 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     });
     await this.store.record([e]);
     await this.reload();
-    new import_obsidian38.Notice(ok ? "Added to today's journal." : "Saved in Commons; it will be added to today's note when the note can be written.");
+    new import_obsidian39.Notice(ok ? "Added to today's journal." : "Saved in Commons; it will be added to today's note when the note can be written.");
   }
   /** Write any of this device's entries that couldn't reach today's note yet. */
   async retryJournal() {
@@ -5492,8 +5818,8 @@ var CommonsPlugin = class extends import_obsidian38.Plugin {
     const today = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
     const waiting = [...this.journal.entries.values()].filter((e) => !e.inNote && !e.deleted && e.dev === me && e.date === today);
     if (!waiting.length) return;
-    const day = await readJournalDay(this.app, today);
-    const present = new Set(Object.values(day).flatMap((t) => entryIdsIn(t != null ? t : "")));
+    const day2 = await readJournalDay(this.app, today);
+    const present = new Set(Object.values(day2).flatMap((t) => entryIdsIn(t != null ? t : "")));
     for (const e of waiting) {
       const ev = this.loadInfo.events.find((x) => x.id === e.id);
       const noteText = typeof (ev == null ? void 0 : ev.noteText) === "string" && ev.noteText ? ev.noteText : "";
