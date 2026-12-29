@@ -424,6 +424,7 @@ function blankMember(id, p = {}) {
 function pkId(uuid) {
   return String(uuid != null ? uuid : "").toLowerCase().replace(/-/g, "");
 }
+var LINKABLE_SPECIALS = [SPECIAL.unsure, SPECIAL.unknown];
 function whoFromPk(pkWho, links) {
   if (pkWho.length === 0) return [SPECIAL.nobody];
   const byPk = /* @__PURE__ */ new Map();
@@ -436,15 +437,14 @@ function whoFromPk(pkWho, links) {
       if (!out.includes(m)) out.push(m);
     } else unknown = true;
   }
-  if (unknown) out.push(SPECIAL.unknown);
+  if (unknown && !out.includes(SPECIAL.unknown)) out.push(SPECIAL.unknown);
   return out;
 }
 function pkMembersOf(who, links) {
-  if (who.includes(SPECIAL.nobody) && who.every((w) => w.startsWith("?"))) return [];
   const out = [];
   for (const w of who) {
-    if (w.startsWith("?")) continue;
     const u = links.get(w);
+    if (w.startsWith("?") && !u) continue;
     if (!u) return null;
     if (!out.includes(u)) out.push(u);
   }
@@ -4148,19 +4148,26 @@ function linkRows(s, pkMembers) {
   return pkMembers.map((pk) => {
     var _a, _b;
     const mid = byPk.get(pk.uuid.toLowerCase());
-    const linked = mid ? (_a = s.members.get(mid)) != null ? _a : null : null;
+    const linkedSpecial = mid && LINKABLE_SPECIALS.includes(mid) ? mid : "";
+    const linked = mid && !linkedSpecial ? (_a = s.members.get(mid)) != null ? _a : null : null;
     let suggest = null;
-    if (!linked) {
+    if (!linked && !linkedSpecial) {
       const names = [pk.name, (_b = pk.display_name) != null ? _b : ""].map((n) => n.trim().toLowerCase()).filter(Boolean);
       const hits = unlinked.filter((m) => names.includes(m.name.trim().toLowerCase()));
       if (hits.length === 1) suggest = hits[0];
     }
-    return { pk, linked, suggest };
+    return { pk, linked, linkedSpecial, suggest };
   });
 }
 function missingInPk(s, pkMembers) {
   const have = new Set(pkMembers.map((p) => p.uuid.toLowerCase()));
-  return [...s.pkLinks].filter(([, u]) => !have.has(u)).map(([m]) => s.members.get(m)).filter((m) => !!m);
+  return [...s.pkLinks].filter(([, u]) => !have.has(u)).map(([m]) => {
+    var _a;
+    return (_a = s.members.get(m)) != null ? _a : LINKABLE_SPECIALS.includes(m) ? blankMember(m, { name: SPECIAL_LABEL[m] }) : void 0;
+  }).filter((m) => !!m);
+}
+function specialCandidates(s) {
+  return LINKABLE_SPECIALS.filter((id) => !s.pkLinks.has(id)).map((id) => ({ id, label: SPECIAL_LABEL[id] }));
 }
 function linkCandidates(s) {
   return [...s.members.values()].filter((m) => m.status !== "archived" && !s.pkLinks.has(m.id)).sort((a, b) => a.name.localeCompare(b.name));
@@ -4252,8 +4259,9 @@ function sendPlan(s, f) {
   const real = f.who.filter((w) => !w.startsWith("?"));
   const unlinked = real.filter((w) => !s.pkLinks.has(w));
   if (unlinked.length) return { kind: "hold", unlinked };
-  if (real.length === 0) return f.who.includes(SPECIAL.nobody) ? { kind: "send", members: [] } : { kind: "skip" };
-  return { kind: "send", members: (_a = pkMembersOf(f.who, s.pkLinks)) != null ? _a : [] };
+  const members = (_a = pkMembersOf(f.who, s.pkLinks)) != null ? _a : [];
+  if (members.length === 0 && !f.who.includes(SPECIAL.nobody)) return { kind: "skip" };
+  return { kind: "send", members };
 }
 var OTHER_DEVICE_AFTER_MS = 10 * 60 * 1e3;
 function inSendWindow(s, at) {
@@ -4409,7 +4417,7 @@ var PkLinkModal = class extends import_obsidian35.Modal {
     const s = this.plugin.state;
     c.createEl("p", {
       cls: "cmn-muted",
-      text: "Linking tells Commons which of your members is which PluralKit member. Nothing is linked until you choose, and nothing is sent to PluralKit."
+      text: `Linking tells Commons which of your members is which PluralKit member. Nothing is linked until you choose. A placeholder member (for when several are here and it's blurry, or nobody knows who) can stand for "Not sure" or "Unknown": pick it under Link to\u2026.`
     });
     const rows = linkRows(s, this.members);
     if (!rows.length) c.createEl("p", { text: "PluralKit has no members in this system yet." });
@@ -4418,6 +4426,11 @@ var PkLinkModal = class extends import_obsidian35.Modal {
       const set = new import_obsidian35.Setting(c).setName(pkName(r.pk) || "(no name)");
       const col = pkColour(r.pk.color);
       if (col) set.nameEl.prepend(createSpan({ cls: "cmn-dot", attr: { style: `--cmn-member:${col}` } }));
+      if (r.linkedSpecial) {
+        set.setDesc(`Stands for "${SPECIAL_LABEL[r.linkedSpecial]}" in Commons`);
+        set.addButton((b) => b.setButtonText("Unlink").onClick(async () => this.link(r.linkedSpecial, "")));
+        continue;
+      }
       if (r.linked) {
         set.setDesc(`Linked to ${r.linked.name || "Unnamed"}`);
         const linked = r.linked;
@@ -4430,9 +4443,11 @@ var PkLinkModal = class extends import_obsidian35.Modal {
         const m = r.suggest;
         set.addButton((b) => b.setButtonText(`Link to ${m.name}`).setCta().onClick(async () => this.link(m.id, r.pk.uuid)));
       }
-      if (candidates.length)
+      const specials = specialCandidates(s);
+      if (candidates.length || specials.length)
         set.addDropdown((d) => {
           d.addOption("", "Link to\u2026");
+          for (const x of specials) d.addOption(x.id, `${x.label} (for blurry or unknown)`);
           for (const m of candidates) d.addOption(m.id, m.name || "Unnamed");
           d.onChange(async (v) => v && await this.link(v, r.pk.uuid));
         });
